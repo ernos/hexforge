@@ -185,8 +185,6 @@ For features, replace `Root cause` with what the feature does and why.
 ## Documentation
 
 - [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) — Plugin authoring guide.
-- [AGENTS.md](AGENTS.md) — Working contract for agents (this repo's conventions).
-- [BUILD_PLAN.md](BUILD_PLAN.md) — Support contract, milestones, performance targets.
 
 ---
 
