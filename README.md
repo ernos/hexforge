@@ -7,6 +7,8 @@ A fast Linux GUI hex editor. Rust workspace with a GTK4 front end and a GUI-inde
 **Rust**: 1.75+ (edition 2021)  
 **Target**: Ubuntu 22.04+, Debian 12+, RHEL 9+, current Fedora (x86_64 only)
 
+![Screenshot of the program Hexforge](screenshot.png)
+
 ---
 
 ## Features
