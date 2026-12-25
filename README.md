@@ -2,8 +2,8 @@
 
 A fast Linux GUI hex editor. Rust workspace with a GTK4 front end and a GUI-independent core.
 
-**Version**: 1.0.0  
-**License**: MIT OR Apache-2.0  
+**Version**: 1.0.1  
+**License**: Apache-2.0  
 **Rust**: 1.83+ (edition 2021)  
 **Target**: Ubuntu 22.04+, Debian 12+, RHEL 9+, current Fedora (x86_64 only)
 
