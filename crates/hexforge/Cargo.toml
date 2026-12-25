@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 hexcore = { package = "hexcore", path = "../hexcore", version = "0.1.6" }
-hexdisasm = { package = "hexdisasm", path = "../hexdisasm", version = "0.1.0" }
+hexdisasm = { package = "hexdisasm", path = "../hexdisasm", version = "0.1.1" }
 gtk = { package = "gtk4", version = "0.11", default-features = false }
 glib = "0.22"
 gio = "0.22"
