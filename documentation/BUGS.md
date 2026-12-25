@@ -33,6 +33,19 @@ _No open defects currently tracked._
      once covered by CHANGELOG.md. This section is the anti-regression
      memory for the hard-won invariants in AGENTS.md. -->
 
+- **BUG-002 — startup abort on Wayland with `Error 71 (Protocol error)`** —
+  fixed 2026-12-25 (this commit). Root cause: with GTK 4.24 on KDE Plasma
+  Wayland, GTK selected the Vulkan GSK renderer; Mesa's Vulkan Wayland WSI
+  created 1x1 dmabuf buffers whose import KWin rejected (`wl_display.error` 7,
+  "importing the supplied dmabufs failed"), aborting before the first frame.
+  Fix: `configure_gsk_renderer()` in `crates/hexforge/src/main.rs` defaults
+  `GSK_RENDERER=gl` before GTK initializes when the variable is unset, while
+  honoring an explicit user override. Regression: unit test
+  `gsk_renderer_defaults_only_when_unset` plus the real Wayland startup check
+  `timeout 5 ./target/debug/hexforge` (exit 124, no protocol error). Negative
+  control: `GSK_RENDERER=vulkan timeout 5 ./target/debug/hexforge` reproduces
+  the original Error 71/exit 1; unsetting the default reproduces it too.
+  Xvfb/X11 test suite still passes (49 hexforge tests).
 - **BUG-001 — `GtkAdjustment` assertion on tiny/empty files** — fixed
   2026-12-25 (this commit). Root cause: `configure_adjustment` passed
   `page_size = visible_rows` with `upper = row_count(len).max(1)`, breaking

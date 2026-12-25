@@ -39,6 +39,13 @@ the crate versions in `crates/*/Cargo.toml` (there are no git tags yet).
   (`Ctrl+,`), with separate rows for Redo alternate (`Ctrl+Shift+Z`) and
   next/previous navigation.
 
+### Fixed
+
+- BUG-002: default to the OpenGL GSK renderer (`GSK_RENDERER=gl`) when unset so
+  GTK 4.14+ does not pick Vulkan on Wayland, where Mesa/KDE Plasma can reject
+  the initial dmabuf import and abort the app with Wayland error 71 before the
+  first frame. An explicit `GSK_RENDERER` environment value is still honored.
+
 ## [0.1.9]
 
 ### Added

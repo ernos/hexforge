@@ -33,7 +33,30 @@ fn window_icon_texture() -> Option<gdk::Texture> {
     Some(texture)
 }
 
+/// GTK 4.14+ may select the Vulkan renderer on Wayland. On KDE Plasma with
+/// Mesa's Vulkan Wayland WSI, the initial 1x1 dmabuf import can be rejected by
+/// the compositor, aborting the process with Wayland protocol error 7
+/// ("importing the supplied dmabufs failed", surfaced as error 71) before the
+/// first frame. Default to the OpenGL renderer (supported by GTK 4.6+) while
+/// still honoring an explicit `GSK_RENDERER` choice from the user.
+fn default_gsk_renderer(existing: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    if existing.is_none() {
+        Some("gl")
+    } else {
+        None
+    }
+}
+
+fn configure_gsk_renderer() {
+    if let Some(renderer) =
+        default_gsk_renderer(std::env::var_os("GSK_RENDERER").as_deref())
+    {
+        std::env::set_var("GSK_RENDERER", renderer);
+    }
+}
+
 fn main() -> glib::ExitCode {
+    configure_gsk_renderer();
     let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|arg| arg == "--self-test-m3") {
         let Some(path) = args.get(2) else {
@@ -113,7 +136,8 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::initial_file_from_sources;
+    use super::{default_gsk_renderer, initial_file_from_sources};
+    use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,6 +147,13 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("hexforge-{name}-{nanos}"))
+    }
+
+    #[test]
+    fn gsk_renderer_defaults_only_when_unset() {
+        assert_eq!(default_gsk_renderer(None), Some("gl"));
+        assert_eq!(default_gsk_renderer(Some(OsStr::new("cairo"))), None);
+        assert_eq!(default_gsk_renderer(Some(OsStr::new("vulkan"))), None);
     }
 
     #[test]
