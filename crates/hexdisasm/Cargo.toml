@@ -5,6 +5,7 @@ description = "GUI-independent x86/x64 disassembler for the HexForge hex editor"
 authors = [ "Maximilian Cornett<max@yourdev.net>" ]
 repository = "https://github.com/ernos/hexforge"
 homepage = "https://www.yourdev.net/hexforge"
+readme = "../../README.md"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

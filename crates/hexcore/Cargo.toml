@@ -1,9 +1,10 @@
 [package]
 name = "hexcore"
-description = "GUI-independent core of the hex editor: byte sources, page cache, search, row formatting"
+description = "GUI-independent core of the HexForge hex editor: byte sources, page cache, search, row formatting"
 authors = [ "Maximilian Cornett<max@yourdev.net>" ]
 repository = "https://github.com/ernos/hexforge"
 homepage = "https://www.yourdev.net/hexforge"
+readme = "../../README.md"
 version = "0.1.6"
 edition.workspace = true
 rust-version.workspace = true
