@@ -1975,6 +1975,35 @@ fn bookmarks_text(bookmarks: &[u64], caret: u64) -> String {
     out
 }
 
+/// Assembled instruction bytes for the caret line, pending application.
+#[derive(Clone, Debug)]
+struct PreparedInstructionEdit {
+    offset: u64,
+    remove_len: u64,
+    bytes: Vec<u8>,
+    epoch: u64,
+}
+
+impl PreparedInstructionEdit {
+    /// Number of trailing old-instruction bytes that a shorter encoding would
+    /// leave empty and that can be filled with NOP (`0x90`).
+    fn padding_len(&self) -> usize {
+        (self.remove_len as usize).saturating_sub(self.bytes.len())
+    }
+
+    fn needs_nop_padding(&self) -> bool {
+        self.padding_len() > 0
+    }
+
+    fn final_bytes(&self, pad_with_nops: bool) -> Vec<u8> {
+        let mut bytes = self.bytes.clone();
+        if pad_with_nops && self.needs_nop_padding() {
+            bytes.resize(self.remove_len as usize, 0x90);
+        }
+        bytes
+    }
+}
+
 /// One rendered disassembly line in the pane.
 #[derive(Clone, Debug)]
 struct DisasmLine {
@@ -2813,17 +2842,19 @@ impl AppState {
         Ok((line.offset, line.len as u64, line.asm.clone()))
     }
 
-    /// Assemble `text` at the caret instruction and splice the resulting bytes
-    /// over the old instruction. Size-changing and undoable through `splice`.
-    fn edit_instruction(&self, grid: &HexGrid, text: &str) -> Result<usize, String> {
-        let (document, epoch, offset, remove_len, bitness, syntax) = {
+    /// Assemble `text` for the caret instruction without modifying the
+    /// document yet. A shorter encoding may need NOP padding confirmation.
+    fn prepare_instruction_edit(&self, text: &str) -> Result<PreparedInstructionEdit, String> {
+        let (epoch, offset, remove_len, bitness, syntax) = {
             let state = self.inner.borrow();
             if !state.edit_mode {
                 return Err("View mode: enable Edit Mode to edit instructions".into());
             }
+            if state.file_len == 0 || state.document.is_none() {
+                return Err("Open a file first".into());
+            }
             let (offset, remove_len, _) = self.current_disasm_instruction()?;
             (
-                state.document.clone().ok_or("Open a file first")?,
                 state.document_epoch,
                 offset,
                 remove_len,
@@ -2836,14 +2867,35 @@ impl AppState {
         if bytes.is_empty() {
             return Err("Assembly produced no bytes".into());
         }
+        Ok(PreparedInstructionEdit {
+            offset,
+            remove_len,
+            bytes,
+            epoch,
+        })
+    }
+
+    /// Apply a prepared instruction edit via a size-changing, undoable splice.
+    /// When the encoding is shorter than the old instruction, `pad_with_nops`
+    /// fills the remaining slot bytes with `0x90` instead of shrinking.
+    fn apply_instruction_edit(
+        &self,
+        grid: &HexGrid,
+        plan: &PreparedInstructionEdit,
+        pad_with_nops: bool,
+    ) -> Result<usize, String> {
+        let bytes = plan.final_bytes(pad_with_nops);
         let inserted_len = bytes.len() as u64;
+        let offset = plan.offset;
+        let remove_len = plan.remove_len;
         let mut state = self.inner.borrow_mut();
         if !state.edit_mode {
             return Err("View mode: enable Edit Mode to edit instructions".into());
         }
-        if state.document_epoch != epoch {
+        if state.document_epoch != plan.epoch {
             return Err("Document changed while editing the instruction".into());
         }
+        let document = state.document.clone().ok_or("Open a file first")?;
         if remove_len != inserted_len {
             Self::cancel_active_search(&mut state);
         }
@@ -2864,11 +2916,23 @@ impl AppState {
             outcome.new_len,
             Some((offset, remove_len, inserted_len)),
         );
+        let padding = plan.padding_len();
+        let detail = if pad_with_nops && padding > 0 {
+            format!(
+                "padded {padding} byte(s) with NOP to fill the {remove_len}-byte slot, length {}",
+                outcome.new_len
+            )
+        } else {
+            format!(
+                "{remove_len} -> {inserted_len} byte(s), length {}",
+                outcome.new_len
+            )
+        };
         set_status(
             &state,
             &format!(
-                "Assembled {inserted_len} byte(s) at 0x{offset:X} ({remove_len} -> {inserted_len} byte(s), length {})",
-                outcome.new_len
+                "Assembled {} byte(s) at 0x{offset:X} ({detail})",
+                plan.bytes.len()
             ),
         );
         drop(state);
@@ -4418,14 +4482,60 @@ fn show_edit_instruction_dialog(window: &ApplicationWindow, app_state: AppState,
     let entry_c = entry.clone();
     let error_c = error_label.clone();
     dialog.connect_response(move |d, response| {
-        if response == ResponseType::Ok {
-            let text = entry_c.text().to_string();
-            match app.edit_instruction(&grid_c, &text) {
-                Ok(_) => d.close(),
-                Err(err) => error_c.set_text(&err),
-            }
-        } else {
+        if response != ResponseType::Ok {
             d.close();
+            return;
+        }
+        error_c.set_text("");
+        let text = entry_c.text().to_string();
+        let plan = match app.prepare_instruction_edit(&text) {
+            Ok(plan) => Rc::new(plan),
+            Err(err) => {
+                error_c.set_text(&err);
+                return;
+            }
+        };
+        if plan.needs_nop_padding() {
+            let padding = plan.padding_len();
+            let warning = gtk::MessageDialog::builder()
+                .transient_for(d)
+                .modal(true)
+                .title("Shorter instruction")
+                .message_type(gtk::MessageType::Warning)
+                .buttons(gtk::ButtonsType::None)
+                .text("Assembled instruction is shorter than the original")
+                .secondary_text(format!(
+                    "The original instruction is {} byte(s), but the assembled encoding is {} byte(s). Fill the remaining {padding} byte(s) with NOP (0x90) to keep the instruction slot, or shrink the document?",
+                    plan.remove_len,
+                    plan.bytes.len()
+                ))
+                .build();
+            warning.add_button("Fill with NOPs", ResponseType::Yes);
+            warning.add_button("Shrink document", ResponseType::No);
+            warning.add_button("Cancel", ResponseType::Cancel);
+            warning.set_default_response(ResponseType::Yes);
+            let app_w = app.clone();
+            let grid_w = grid_c.clone();
+            let error_w = error_c.clone();
+            let edit_dialog = d.clone();
+            let plan_w = plan.clone();
+            warning.connect_response(move |w, response| {
+                w.close();
+                if response != ResponseType::Yes && response != ResponseType::No {
+                    return;
+                }
+                let pad = response == ResponseType::Yes;
+                match app_w.apply_instruction_edit(&grid_w, &plan_w, pad) {
+                    Ok(_) => edit_dialog.close(),
+                    Err(err) => error_w.set_text(&err),
+                }
+            });
+            warning.present();
+            return;
+        }
+        match app.apply_instruction_edit(&grid_c, &plan, false) {
+            Ok(_) => d.close(),
+            Err(err) => error_c.set_text(&err),
         }
     });
     dialog.present();
@@ -8295,7 +8405,7 @@ mod ui_regressions {
 
             // View mode blocks assembling.
             asm_state.inner.borrow_mut().edit_mode = false;
-            assert!(asm_state.edit_instruction(&asm_grid, "nop").is_err());
+            assert!(asm_state.prepare_instruction_edit("nop").is_err());
             assert_eq!(read_live(&asm_state).len(), 64);
             asm_state.inner.borrow_mut().edit_mode = true;
 
@@ -8410,27 +8520,122 @@ mod ui_regressions {
                 "redo did not re-decode"
             );
 
-            // Shrinking edit: replace the 10-byte mov with a 1-byte nop.
-            asm_state.inner.borrow_mut().caret = 0;
-            assert_eq!(
-                asm_state.edit_instruction(&asm_grid, "nop").unwrap(),
-                1
-            );
-            {
-                let st = asm_state.inner.borrow();
-                assert_eq!(st.file_len, 62);
-                assert!(st.disasm_lines.is_empty(), "edit invalidates decoded lines");
+            fn find_dialog(title: &str) -> Option<gtk::Dialog> {
+                gtk::Window::list_toplevels().into_iter().find_map(|w| {
+                    w.downcast::<gtk::Dialog>()
+                        .ok()
+                        .filter(|d| d.title().as_deref() == Some(title))
+                })
             }
+
+            // Shorter encoding: replacing the 10-byte mov with a 1-byte nop
+            // must warn; filling the rest with NOPs keeps the 10-byte slot.
+            asm_state.inner.borrow_mut().caret = 0;
+            let plan = asm_state.prepare_instruction_edit("nop").unwrap();
+            assert!(plan.needs_nop_padding());
+            assert_eq!(plan.padding_len(), 9);
+            assert_eq!(plan.bytes, vec![0x90]);
+            assert_eq!(plan.final_bytes(false), vec![0x90]);
+            let padded = plan.final_bytes(true);
+            assert_eq!(padded.len(), 10);
+            assert!(padded[..1] == [0x90] && padded[1..].iter().all(|&b| b == 0x90));
+
+            edit_action.activate(None);
+            assert!(
+                pump_until(1000, &|| find_dialog("Edit Instruction").is_some()),
+                "second edit dialog did not open"
+            );
+            let fill_dialog = find_dialog("Edit Instruction").unwrap();
+            let fill_entry =
+                find_entry(fill_dialog.upcast_ref::<Widget>()).expect("fill dialog entry");
+            fill_entry.set_text("nop");
+            fill_dialog.response(ResponseType::Ok);
+            assert!(
+                pump_until(1000, &|| find_dialog("Shorter instruction").is_some()),
+                "shorter-encoding warning did not appear"
+            );
+            assert_eq!(
+                read_live(&asm_state).len(),
+                71,
+                "document must not change before the padding choice"
+            );
+            find_dialog("Shorter instruction")
+                .unwrap()
+                .response(ResponseType::Yes);
+            assert!(
+                pump_until(3000, &|| {
+                    let st = asm_state.inner.borrow();
+                    st.file_len == 71
+                        && st
+                            .disasm_lines
+                            .first()
+                            .is_some_and(|l| l.offset == 0 && l.len == 1 && l.asm == "nop")
+                }),
+                "NOP fill did not apply and re-decode"
+            );
+            assert!(
+                find_dialog("Edit Instruction").is_none(),
+                "edit dialog must close after filling with NOPs"
+            );
+            let filled = read_live(&asm_state);
+            assert_eq!(filled.len(), 71, "fill keeps the document length");
+            assert!(
+                filled[..10].iter().all(|&b| b == 0x90),
+                "remaining old slot bytes must be NOPs: {:02X?}",
+                &filled[..12]
+            );
+            assert_eq!(filled[10], 0x90);
+            assert_eq!(filled[11], 0xC3);
+            assert_eq!(asm_state.inner.borrow().caret, 0);
+
+            // Undo restores the grown 10-byte mov for the shrink test.
+            asm_state.undo(&asm_grid).unwrap();
+            assert_eq!(asm_state.inner.borrow().file_len, 71);
+            assert_eq!(read_live(&asm_state)[0], 0x48);
+            assert!(
+                pump_until(3000, &|| {
+                    asm_state
+                        .inner
+                        .borrow()
+                        .disasm_lines
+                        .first()
+                        .is_some_and(|l| l.offset == 0 && l.len == 10)
+                }),
+                "undo did not re-decode the grown mov"
+            );
+
+            // Shrink option: the warning also allows removing the unused bytes.
+            edit_action.activate(None);
+            assert!(
+                pump_until(1000, &|| find_dialog("Edit Instruction").is_some()),
+                "third edit dialog did not open"
+            );
+            let shrink_dialog = find_dialog("Edit Instruction").unwrap();
+            let shrink_entry =
+                find_entry(shrink_dialog.upcast_ref::<Widget>()).expect("shrink dialog entry");
+            shrink_entry.set_text("nop");
+            shrink_dialog.response(ResponseType::Ok);
+            assert!(
+                pump_until(1000, &|| find_dialog("Shorter instruction").is_some()),
+                "shorter-encoding warning did not appear for shrink"
+            );
+            find_dialog("Shorter instruction")
+                .unwrap()
+                .response(ResponseType::No);
+            assert!(
+                pump_until(3000, &|| {
+                    let st = asm_state.inner.borrow();
+                    st.file_len == 62
+                        && st
+                            .disasm_lines
+                            .first()
+                            .is_some_and(|l| l.offset == 0 && l.len == 1)
+                }),
+                "shrink option did not update and re-decode"
+            );
+            assert!(find_dialog("Edit Instruction").is_none());
             let shrunk = read_live(&asm_state);
             assert_eq!(&shrunk[0..3], &[0x90, 0x90, 0xC3]);
-            assert!(pump_until(3000, &|| {
-                asm_state
-                    .inner
-                    .borrow()
-                    .disasm_lines
-                    .first()
-                    .is_some_and(|l| l.offset == 0 && l.len == 1)
-            }));
 
             // Undo the shrink and the grow back to the original fixture.
             asm_state.undo(&asm_grid).unwrap();

@@ -32,8 +32,12 @@ the crate versions in `crates/*/Cargo.toml` (there are no git tags yet).
   effective bitness) is encoded by `hexdisasm::assemble` and spliced over
   the old instruction bytes; length-changing edits shift the rest of the
   file, are undoable/redoable, and immediately re-decode from live document
-  bytes. Invalid or unsupported instructions show an error in the dialog
-  and leave the document unchanged.
+  bytes. If the assembled encoding is shorter than the original instruction
+  (for example replacing a 2-byte instruction with `nop`), a warning asks
+  whether to fill the remaining slot bytes with NOP (`0x90`) — keeping the
+  instruction length and the rest of the file fixed — or shrink the document;
+  Cancel keeps the edit dialog open with no changes. Invalid or unsupported
+  instructions show an error in the dialog and leave the document unchanged.
 - Synchronized x86/x64 disassembly pane (`TODO.md` disassembly view item):
   toggle it from the header "Disasm" button or View → Toggle Disassembly.
   It decodes a visible 4096-byte window of live document bytes on a worker

@@ -132,15 +132,16 @@ Item format:
   Edit → Edit Instruction… / `win.edit-instruction` (`Ctrl+Shift+E`) open a
   dialog prefilled from the instruction at the caret; Assemble splices the
   result as a size-changing, undoable edit and re-decodes live document
-  bytes; errors stay in the dialog without touching the document.
+  bytes; errors stay in the dialog without touching the document. A shorter
+  encoding warns and offers filling the remaining slot bytes with NOP
+  (`0x90`) or shrinking the document (or Cancel).
   Acceptance: `cargo test --workspace` passed (24 `hexdisasm` including
   decode→edit→assemble round-trips across all three syntaxes and
   16/32/64-bit modes, plus `hexforge`/`hexcore`);
   `xvfb-run -a cargo test -p hexforge` passed (43, including the assembling
-  grow/shrink/undo/redo dialog scenario); negative control (truncating the
-  assembled bytes in the splice path) made the length-changing test fail and
-  restoring it passed; `cargo clippy --workspace --all-targets -- -D
-  warnings` passed (only pre-existing `package.tags` manifest warnings).
+  grow/shrink/NOP-fill/undo/redo dialog scenario and negative control);
+  `cargo clippy --workspace --all-targets -- -D warnings` passed (only
+  pre-existing `package.tags` manifest warnings).
 - **Disassembly view (`hexdisasm` phase 2)** — 2026-12-25 (this commit):
   synchronized disassembly pane in the outer vertical `GtkPaned` (toggle
   via header "Disasm" button or View → Toggle Disassembly), hidden by
