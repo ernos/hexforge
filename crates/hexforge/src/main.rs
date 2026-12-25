@@ -4,10 +4,27 @@ mod ui;
 
 use std::path::PathBuf;
 
+use gtk::gdk;
+use gtk::gdk_pixbuf;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow};
 
 const APP_ID: &str = "io.hexforge.HexForge";
+/// Application icon, embedded at compile time so the binary is self-contained
+/// (mirrors how built-in themes are embedded via `include_str!`).
+const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
+/// Decodes the embedded PNG into a `gdk::Texture` suitable for the window
+/// icon. Returns `None` rather than panicking if the icon cannot be decoded,
+/// so a broken/absent icon never prevents the editor from starting.
+fn window_icon_texture() -> Option<gdk::Texture> {
+    let loader = gdk_pixbuf::PixbufLoader::new();
+    if loader.write(ICON_PNG).is_err() || loader.close().is_err() {
+        return None;
+    }
+    let pixbuf = loader.pixbuf()?;
+    Some(gdk::Texture::for_pixbuf(&pixbuf))
+}
 
 fn main() -> glib::ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
@@ -73,6 +90,17 @@ fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
         state,
         initial_file,
     )));
+    if let Some(icon) = window_icon_texture() {
+        // The window's surface (a `gdk::Toplevel`) only exists once the widget
+        // is realized, so set the icon list from the realize handler.
+        window.connect_realize(move |window| {
+            if let Some(surface) = window.surface() {
+                if let Some(toplevel) = surface.downcast_ref::<gdk::Toplevel>() {
+                    toplevel.set_icon_list(std::slice::from_ref(&icon));
+                }
+            }
+        });
+    }
     window.present();
 }
 
