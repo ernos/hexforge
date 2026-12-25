@@ -23,7 +23,14 @@ fn window_icon_texture() -> Option<gdk::Texture> {
         return None;
     }
     let pixbuf = loader.pixbuf()?;
-    Some(gdk::Texture::for_pixbuf(&pixbuf))
+    let texture = gdk::Texture::for_pixbuf(&pixbuf);
+    // Wayland compositors that implement `xdg_toplevel_icon_v1` (e.g. KDE
+    // Plasma) reject non-square icon buffers with a fatal protocol error, so
+    // refuse to set a non-square icon rather than abort the whole app.
+    if texture.width() != texture.height() {
+        return None;
+    }
+    Some(texture)
 }
 
 fn main() -> glib::ExitCode {
