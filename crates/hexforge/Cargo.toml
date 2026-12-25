@@ -1,6 +1,6 @@
 [package]
 name = "hexforge"
-version = "0.1.6"
+version = "0.1.7"
 description = "GTK4 vertical slice for the HexForge hex editor"
 authors = [ "Maximilian Cornett<max@yourdev.net>" ]
 repository = "https://github.com/ernos/hexforge"
