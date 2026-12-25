@@ -21,6 +21,24 @@ the crate versions in `crates/*/Cargo.toml` (there are no git tags yet).
   `BUILD_PLAN.md` on 2026-12-25; treat older entries as summaries, not
   as a substitute for the commit messages.
 
+## [Unreleased]
+
+### Added
+
+- Rebindable keyboard shortcuts in Settings → Keybindings: each action row has
+  Change… and Reset buttons, and recording a new key or combination (for example
+  `Ctrl+X`, `Alt+F2`, or a function key) applies immediately and persists as
+  `keybinding.<action>=<shortcut>` in `settings.conf`. Conflicts with another
+  action are rejected while recording, Reset/Reset all restore defaults, and
+  grid-handled commands (copy/paste, select all, delete/backspace, bookmarks,
+  comment, clear selection) plus menu/window actions (open/save/undo/redo/find/
+  goto/edit-instruction/settings, etc.) all follow the configured bindings.
+  Existing configs without keybinding lines keep the old defaults.
+- Settings → Keybindings also exposes previously undocumented actions: Quit
+  (`Ctrl+Q`), Toggle disassembly pane (unassigned by default), and Open Settings
+  (`Ctrl+,`), with separate rows for Redo alternate (`Ctrl+Shift+Z`) and
+  next/previous navigation.
+
 ## [0.1.9]
 
 ### Added

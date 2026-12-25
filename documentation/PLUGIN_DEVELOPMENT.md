@@ -619,7 +619,7 @@ cargo run -p hexforge --bin hexforge
 | Plugin | Capabilities | Description |
 |--------|--------------|-------------|
 | `xor` | transform, commands, inspect | XOR selection with 0xFF. |
-| `comments` | inspect, commands, annotations, analyze | Per-byte comment column with `;` keybinding. |
+| `comments` | inspect, commands, annotations, analyze | Per-byte comment column with `;` keybinding (rebindable in Settings → Keybindings). |
 | `file-header` | inspect, commands | Displays PE/ELF header info. |
 
 Inspect their source under `plugins/` for real-world patterns.

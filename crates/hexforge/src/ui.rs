@@ -57,6 +57,9 @@ struct AppSettings {
     theme: String,
     /// Recently opened files, most recent first, deduplicated.
     recent_files: Vec<PathBuf>,
+    /// Shortcut overrides keyed by `ShortcutAction::id()`; absent means the
+    /// built-in default (`"None"` explicitly disables a binding).
+    keybindings: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -71,6 +74,7 @@ impl Default for AppSettings {
             window_height: 760,
             theme: "light".to_string(),
             recent_files: Vec::new(),
+            keybindings: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -128,6 +132,16 @@ impl AppSettings {
                 "theme" if !raw.is_empty() => {
                     settings.theme = raw.to_string();
                 }
+                key if key.starts_with("keybinding.") => {
+                    let id = &key["keybinding.".len()..];
+                    if let Some(action) = shortcut_action_by_id(id) {
+                        if raw.eq_ignore_ascii_case("none") {
+                            settings.set_shortcut(action, None);
+                        } else if let Some(shortcut) = Shortcut::parse(raw) {
+                            settings.set_shortcut(action, Some(shortcut));
+                        }
+                    }
+                }
                 // One line per entry, most recent first; a repeated key
                 // (rather than a comma list) so paths containing ',' or
                 // '=' survive the round trip.
@@ -158,6 +172,9 @@ impl AppSettings {
         );
         for path in &self.recent_files {
             text.push_str(&format!("recent_file={}\n", path.display()));
+        }
+        for (action_id, shortcut) in &self.keybindings {
+            text.push_str(&format!("keybinding.{action_id}={shortcut}\n"));
         }
         text
     }
@@ -192,32 +209,605 @@ impl AppSettings {
             .cloned()
             .collect()
     }
+
+    fn shortcut(&self, action: ShortcutAction) -> Option<Shortcut> {
+        match self.keybindings.get(action.id()) {
+            Some(raw) if raw.eq_ignore_ascii_case("none") => None,
+            Some(raw) => Shortcut::parse(raw).or_else(|| action.default_shortcut()),
+            None => action.default_shortcut(),
+        }
+    }
+
+    fn shortcut_label(&self, action: ShortcutAction) -> String {
+        self.shortcut(action)
+            .map(|shortcut| shortcut.format())
+            .unwrap_or_else(|| "Unassigned".to_string())
+    }
+
+    fn set_shortcut(&mut self, action: ShortcutAction, shortcut: Option<Shortcut>) {
+        if shortcut == action.default_shortcut() {
+            self.keybindings.remove(action.id());
+        } else {
+            let value = shortcut
+                .map(|shortcut| shortcut.format())
+                .unwrap_or_else(|| "None".to_string());
+            self.keybindings.insert(action.id().to_string(), value);
+        }
+    }
+
+    fn reset_shortcut(&mut self, action: ShortcutAction) {
+        self.keybindings.remove(action.id());
+    }
+
+    fn shortcut_conflict(
+        &self,
+        action: ShortcutAction,
+        shortcut: Shortcut,
+    ) -> Option<ShortcutAction> {
+        SHORTCUT_DEFS
+            .iter()
+            .map(|def| def.action)
+            .find(|&other| other != action && self.shortcut(other) == Some(shortcut))
+    }
+
+    fn shortcut_action_for(&self, pressed: Shortcut) -> Option<ShortcutAction> {
+        SHORTCUT_DEFS
+            .iter()
+            .map(|def| def.action)
+            .find(|&action| self.shortcut(action) == Some(pressed))
+    }
 }
 
-const KEYBINDINGS: &[(&str, &str)] = &[
-    ("Ctrl+O", "Open file"),
-    ("Ctrl+S", "Save"),
-    ("Ctrl+Shift+S", "Save As…"),
-    ("Ctrl+Z", "Undo"),
-    ("Ctrl+Y / Ctrl+Shift+Z", "Redo"),
-    ("Ctrl+F", "Find"),
-    ("F3 / Shift+F3", "Next / previous search result"),
-    ("Count button/menu", "Count all matches (bounded list)"),
-    ("Ctrl+G", "Go to offset"),
-    ("Ctrl+C", "Copy selection as hex"),
-    ("Ctrl+V", "Paste hex bytes (insert at caret / over selection)"),
-    ("Ctrl+A", "Select all"),
-    ("Ctrl+B", "Toggle bookmark at caret"),
-    ("F2 / Shift+F2", "Next / previous bookmark"),
-    ("Arrows / PageUp / PageDown / Home / End", "Move caret"),
-    ("Shift + navigation/click", "Extend selection"),
-    ("Esc", "Clear selection/highlight"),
-    ("Delete", "Delete selection/byte at caret (shrinks file)"),
-    ("Backspace", "Zero selection/byte at caret (0x00, no resize)"),
-    ("Hex digits (Edit Mode, hex pane)", "Overwrite nibble"),
-    ("Printable ASCII (Edit Mode, ASCII pane)", "Overwrite byte"),
-    ("; (semicolon)", "Add/edit comment at caret (when Comments plugin enabled)"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Shortcut {
+    key: Key,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    super_key: bool,
+}
+
+impl Shortcut {
+    fn from_event(key: Key, mods: gtk::gdk::ModifierType) -> Self {
+        Self {
+            key: normalize_shortcut_key(key),
+            ctrl: mods.contains(gtk::gdk::ModifierType::CONTROL_MASK),
+            shift: mods.contains(gtk::gdk::ModifierType::SHIFT_MASK),
+            alt: mods.contains(gtk::gdk::ModifierType::ALT_MASK),
+            super_key: mods.contains(gtk::gdk::ModifierType::SUPER_MASK)
+                || mods.contains(gtk::gdk::ModifierType::META_MASK),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let mut tokens: Vec<&str> = text.split('+').map(str::trim).collect();
+        let key_token = tokens.pop()?;
+        if key_token.is_empty() {
+            return None;
+        }
+        let mut ctrl = false;
+        let mut shift = false;
+        let mut alt = false;
+        let mut super_key = false;
+        for token in tokens {
+            if token.is_empty() {
+                return None;
+            }
+            match token.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" | "primary" => ctrl = true,
+                "shift" => shift = true,
+                "alt" => alt = true,
+                "super" | "meta" | "win" | "windows" => super_key = true,
+                _ => return None,
+            }
+        }
+        let key = parse_shortcut_key(key_token)?;
+        if is_modifier_key(key) || key == Key::VoidSymbol {
+            return None;
+        }
+        Some(Self {
+            key: normalize_shortcut_key(key),
+            ctrl,
+            shift,
+            alt,
+            super_key,
+        })
+    }
+
+    fn format(&self) -> String {
+        let mut out = String::new();
+        if self.ctrl {
+            out.push_str("Ctrl+");
+        }
+        if self.shift {
+            out.push_str("Shift+");
+        }
+        if self.alt {
+            out.push_str("Alt+");
+        }
+        if self.super_key {
+            out.push_str("Super+");
+        }
+        out.push_str(&shortcut_key_label(self.key));
+        out
+    }
+
+    fn to_gtk_accel(self) -> String {
+        let mut out = String::new();
+        if self.ctrl {
+            out.push_str("<Primary>");
+        }
+        if self.shift {
+            out.push_str("<Shift>");
+        }
+        if self.alt {
+            out.push_str("<Alt>");
+        }
+        if self.super_key {
+            out.push_str("<Super>");
+        }
+        let name = self
+            .key
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| "x".to_string());
+        out.push_str(&name);
+        out
+    }
+}
+
+fn normalize_shortcut_key(key: Key) -> Key {
+    if key
+        .to_unicode()
+        .is_some_and(|ch| ch.is_ascii_alphabetic())
+    {
+        key.to_lower()
+    } else {
+        key
+    }
+}
+
+fn is_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Shift_L
+            | Key::Shift_R
+            | Key::Control_L
+            | Key::Control_R
+            | Key::Alt_L
+            | Key::Alt_R
+            | Key::Super_L
+            | Key::Super_R
+            | Key::Meta_L
+            | Key::Meta_R
+            | Key::Hyper_L
+            | Key::Hyper_R
+            | Key::Caps_Lock
+            | Key::Shift_Lock
+            | Key::Num_Lock
+            | Key::ISO_Level3_Shift
+            | Key::ISO_Level5_Shift
+    )
+}
+
+fn parse_shortcut_key(token: &str) -> Option<Key> {
+    let lower = token.to_ascii_lowercase();
+    let key = match lower.as_str() {
+        "delete" | "del" => Key::Delete,
+        "backspace" | "back_space" | "bksp" => Key::BackSpace,
+        "escape" | "esc" => Key::Escape,
+        "enter" | "return" => Key::Return,
+        "space" | "spacebar" => Key::space,
+        "tab" => Key::Tab,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "pageup" | "page_up" | "pgup" => Key::Page_Up,
+        "pagedown" | "page_down" | "pgdn" => Key::Page_Down,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "insert" | "ins" => Key::Insert,
+        ";" | "semicolon" => Key::semicolon,
+        "," | "comma" => Key::comma,
+        "." | "period" | "dot" => Key::period,
+        "/" | "slash" => Key::slash,
+        "\\" | "backslash" => Key::backslash,
+        "'" | "apostrophe" => Key::apostrophe,
+        "[" | "bracketleft" => Key::bracketleft,
+        "]" | "bracketright" => Key::bracketright,
+        "-" | "minus" => Key::minus,
+        "=" | "equal" => Key::equal,
+        "+" | "plus" => Key::plus,
+        "`" | "grave" => Key::grave,
+        _ => {
+            let chars: Vec<char> = token.chars().collect();
+            if chars.len() == 1 && chars[0].is_ascii_alphanumeric() {
+                let name = chars[0].to_ascii_lowercase().to_string();
+                return Key::from_name(name.as_str());
+            }
+            if let Some(number) = lower
+                .strip_prefix('f')
+                .and_then(|digits| digits.parse::<u8>().ok())
+            {
+                if (1..=24).contains(&number) {
+                    return Key::from_name(format!("F{number}").as_str());
+                }
+            }
+            return Key::from_name(token);
+        }
+    };
+    Some(key)
+}
+
+fn shortcut_key_label(key: Key) -> String {
+    match key {
+        Key::Delete => return "Delete".to_string(),
+        Key::BackSpace => return "Backspace".to_string(),
+        Key::Escape => return "Escape".to_string(),
+        Key::Return => return "Enter".to_string(),
+        Key::space => return "Space".to_string(),
+        Key::Tab => return "Tab".to_string(),
+        Key::Up => return "Up".to_string(),
+        Key::Down => return "Down".to_string(),
+        Key::Left => return "Left".to_string(),
+        Key::Right => return "Right".to_string(),
+        Key::Page_Up => return "PageUp".to_string(),
+        Key::Page_Down => return "PageDown".to_string(),
+        Key::Home => return "Home".to_string(),
+        Key::End => return "End".to_string(),
+        Key::Insert => return "Insert".to_string(),
+        Key::plus => return "Plus".to_string(),
+        Key::semicolon => return ";".to_string(),
+        Key::comma => return ",".to_string(),
+        Key::period => return ".".to_string(),
+        Key::slash => return "/".to_string(),
+        Key::backslash => return "\\".to_string(),
+        Key::apostrophe => return "'".to_string(),
+        Key::bracketleft => return "[".to_string(),
+        Key::bracketright => return "]".to_string(),
+        Key::minus => return "-".to_string(),
+        Key::equal => return "=".to_string(),
+        Key::grave => return "`".to_string(),
+        _ => {}
+    }
+    if let Some(ch) = key.to_unicode() {
+        if ch.is_ascii_alphabetic() {
+            return ch.to_ascii_uppercase().to_string();
+        }
+        if ch.is_ascii_digit() {
+            return ch.to_string();
+        }
+    }
+    key.name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ShortcutAction {
+    Open,
+    Save,
+    SaveAs,
+    Quit,
+    Undo,
+    Redo,
+    RedoAlt,
+    Find,
+    FindNext,
+    FindPrev,
+    Goto,
+    Copy,
+    Paste,
+    SelectAll,
+    BookmarkToggle,
+    BookmarkNext,
+    BookmarkPrev,
+    Delete,
+    Backspace,
+    ClearSelection,
+    EditInstruction,
+    ToggleDisasm,
+    Settings,
+    Comment,
+}
+
+struct ShortcutActionDef {
+    action: ShortcutAction,
+    id: &'static str,
+    label: &'static str,
+    default: &'static str,
+    window_action: Option<&'static str>,
+}
+
+const SHORTCUT_DEFS: &[ShortcutActionDef] = &[
+    ShortcutActionDef {
+        action: ShortcutAction::Open,
+        id: "open",
+        label: "Open file",
+        default: "Ctrl+O",
+        window_action: Some("win.open"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Save,
+        id: "save",
+        label: "Save",
+        default: "Ctrl+S",
+        window_action: Some("win.save"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::SaveAs,
+        id: "save-as",
+        label: "Save As…",
+        default: "Ctrl+Shift+S",
+        window_action: Some("win.save-as"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Quit,
+        id: "quit",
+        label: "Quit",
+        default: "Ctrl+Q",
+        window_action: Some("win.quit"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Undo,
+        id: "undo",
+        label: "Undo",
+        default: "Ctrl+Z",
+        window_action: Some("win.undo"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Redo,
+        id: "redo",
+        label: "Redo",
+        default: "Ctrl+Y",
+        window_action: Some("win.redo"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::RedoAlt,
+        id: "redo-alt",
+        label: "Redo (alternate)",
+        default: "Ctrl+Shift+Z",
+        window_action: Some("win.redo"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Find,
+        id: "find",
+        label: "Find",
+        default: "Ctrl+F",
+        window_action: Some("win.find"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::FindNext,
+        id: "find-next",
+        label: "Find next / next search result",
+        default: "F3",
+        window_action: Some("win.find-next"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::FindPrev,
+        id: "find-prev",
+        label: "Find previous / previous search result",
+        default: "Shift+F3",
+        window_action: Some("win.find-prev"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Goto,
+        id: "goto",
+        label: "Go to offset",
+        default: "Ctrl+G",
+        window_action: Some("win.goto"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Copy,
+        id: "copy",
+        label: "Copy selection as hex",
+        default: "Ctrl+C",
+        window_action: None,
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Paste,
+        id: "paste",
+        label: "Paste hex bytes (insert at caret / over selection)",
+        default: "Ctrl+V",
+        window_action: None,
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::SelectAll,
+        id: "select-all",
+        label: "Select all",
+        default: "Ctrl+A",
+        window_action: None,
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::BookmarkToggle,
+        id: "bookmark-toggle",
+        label: "Toggle bookmark at caret",
+        default: "Ctrl+B",
+        window_action: Some("win.bookmark-toggle"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::BookmarkNext,
+        id: "bookmark-next",
+        label: "Next bookmark",
+        default: "F2",
+        window_action: Some("win.bookmark-next"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::BookmarkPrev,
+        id: "bookmark-prev",
+        label: "Previous bookmark",
+        default: "Shift+F2",
+        window_action: Some("win.bookmark-prev"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Delete,
+        id: "delete",
+        label: "Delete selection/byte at caret (shrinks file)",
+        default: "Delete",
+        window_action: None,
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Backspace,
+        id: "backspace",
+        label: "Zero selection/byte at caret (0x00, no resize)",
+        default: "Backspace",
+        window_action: None,
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::ClearSelection,
+        id: "clear-selection",
+        label: "Clear selection/highlight",
+        default: "Escape",
+        window_action: None,
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::EditInstruction,
+        id: "edit-instruction",
+        label: "Edit instruction…",
+        default: "Ctrl+Shift+E",
+        window_action: Some("win.edit-instruction"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::ToggleDisasm,
+        id: "toggle-disasm",
+        label: "Toggle disassembly pane",
+        default: "",
+        window_action: Some("win.toggle-disasm"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Settings,
+        id: "settings",
+        label: "Open Settings",
+        default: "Ctrl+,",
+        window_action: Some("win.settings"),
+    },
+    ShortcutActionDef {
+        action: ShortcutAction::Comment,
+        id: "comment",
+        label: "Add/edit comment at caret (Comments plugin)",
+        default: ";",
+        window_action: None,
+    },
 ];
+
+impl ShortcutAction {
+    fn def(self) -> &'static ShortcutActionDef {
+        SHORTCUT_DEFS
+            .iter()
+            .find(|def| def.action == self)
+            .expect("every ShortcutAction has a definition")
+    }
+
+    fn id(self) -> &'static str {
+        self.def().id
+    }
+
+    fn label(self) -> &'static str {
+        self.def().label
+    }
+
+    fn default_shortcut(self) -> Option<Shortcut> {
+        let default = self.def().default;
+        if default.is_empty() {
+            None
+        } else {
+            Shortcut::parse(default)
+        }
+    }
+}
+
+fn shortcut_action_by_id(id: &str) -> Option<ShortcutAction> {
+    SHORTCUT_DEFS
+        .iter()
+        .find(|def| def.id == id)
+        .map(|def| def.action)
+}
+
+fn all_window_actions() -> Vec<&'static str> {
+    let mut actions = Vec::new();
+    for def in SHORTCUT_DEFS {
+        if let Some(action) = def.window_action {
+            if !actions.contains(&action) {
+                actions.push(action);
+            }
+        }
+    }
+    actions
+}
+
+fn window_accels_for_action(settings: &AppSettings, action: &str) -> Vec<String> {
+    let mut accels = Vec::new();
+    for def in SHORTCUT_DEFS {
+        if def.window_action == Some(action) {
+            if let Some(shortcut) = settings.shortcut(def.action) {
+                let accel = shortcut.to_gtk_accel();
+                if !accels.contains(&accel) {
+                    accels.push(accel);
+                }
+            }
+        }
+    }
+    accels
+}
+
+fn apply_shortcut_accels_for_app(app: &gtk::Application, settings: &AppSettings) {
+    for action in all_window_actions() {
+        let accels = window_accels_for_action(settings, action);
+        let refs: Vec<&str> = accels.iter().map(String::as_str).collect();
+        app.set_accels_for_action(action, &refs);
+    }
+}
+
+fn clear_shortcut_accels_for_app(app: &gtk::Application) {
+    for action in all_window_actions() {
+        app.set_accels_for_action(action, &[]);
+    }
+}
+
+fn restore_shortcut_accels(window: &ApplicationWindow, app_state: &AppState) {
+    let settings = app_state.inner.borrow().settings.clone();
+    if let Some(app) = window.application() {
+        apply_shortcut_accels_for_app(&app, &settings);
+    }
+}
+
+fn apply_shortcut_accels(window: &ApplicationWindow, app_state: &AppState) {
+    restore_shortcut_accels(window, app_state);
+    let (settings, save_as_button, edit_button) = {
+        let state = app_state.inner.borrow();
+        (
+            state.settings.clone(),
+            state.save_as_button.clone(),
+            state.disasm_edit_button.clone(),
+        )
+    };
+    if let Some(button) = save_as_button {
+        button.set_tooltip_text(Some(&format!(
+            "Save a copy to another file ({})",
+            settings.shortcut_label(ShortcutAction::SaveAs)
+        )));
+    }
+    if let Some(button) = edit_button {
+        button.set_tooltip_text(Some(&format!(
+            "Edit instruction at caret ({})",
+            settings.shortcut_label(ShortcutAction::EditInstruction)
+        )));
+    }
+}
+
+fn bookmark_shortcut_hint(settings: &AppSettings) -> String {
+    format!(
+        "{} toggle, {}/{} next/prev.",
+        settings.shortcut_label(ShortcutAction::BookmarkToggle),
+        settings.shortcut_label(ShortcutAction::BookmarkNext),
+        settings.shortcut_label(ShortcutAction::BookmarkPrev),
+    )
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SearchPattern {
@@ -311,6 +901,7 @@ struct DocumentState {
     disasm_label: Option<Label>,
     disasm_widget: Option<DisasmWidget>,
     disasm_adjustment: Option<gtk::Adjustment>,
+    disasm_edit_button: Option<Button>,
 }
 
 impl AppState {
@@ -380,6 +971,7 @@ impl AppState {
                 disasm_label: None,
                 disasm_widget: None,
                 disasm_adjustment: None,
+                disasm_edit_button: None,
             })),
         }
     }
@@ -429,6 +1021,49 @@ impl AppState {
         if let Some(widget) = self.inner.borrow().disasm_widget.clone() {
             widget.queue_draw();
         }
+    }
+
+    /// Apply a shortcut override, rejecting conflicts with another action.
+    /// Callers re-apply window accelerators via `apply_shortcut_accels`.
+    fn set_shortcut_binding(
+        &self,
+        action: ShortcutAction,
+        shortcut: Option<Shortcut>,
+    ) -> Result<(), String> {
+        {
+            let mut state = self.inner.borrow_mut();
+            if let Some(shortcut) = shortcut {
+                if let Some(other) = state.settings.shortcut_conflict(action, shortcut) {
+                    return Err(format!(
+                        "{} is already assigned to {}",
+                        shortcut.format(),
+                        other.label()
+                    ));
+                }
+            }
+            state.settings.set_shortcut(action, shortcut);
+            let _ = state.settings.save();
+        }
+        self.refresh_inspector();
+        Ok(())
+    }
+
+    fn reset_shortcut_binding(&self, action: ShortcutAction) {
+        {
+            let mut state = self.inner.borrow_mut();
+            state.settings.reset_shortcut(action);
+            let _ = state.settings.save();
+        }
+        self.refresh_inspector();
+    }
+
+    fn reset_all_shortcut_bindings(&self) {
+        {
+            let mut state = self.inner.borrow_mut();
+            state.settings.keybindings.clear();
+            let _ = state.settings.save();
+        }
+        self.refresh_inspector();
     }
 
     fn len(&self) -> u64 {
@@ -1480,7 +2115,7 @@ impl AppState {
     }
 
     fn refresh_inspector_with_plugins(&self) {
-        let (document, caret, file_len, inspector_label, bookmarks, bookmarks_label, plugin_fields, path, selection, plugins) = {
+        let (document, caret, file_len, inspector_label, bookmarks, bookmarks_label, bookmark_hint, plugin_fields, path, selection, plugins) = {
             let state = self.inner.borrow();
             (
                 state.document.clone(),
@@ -1489,6 +2124,7 @@ impl AppState {
                 state.inspector_label.clone(),
                 state.bookmarks.clone(),
                 state.bookmarks_label.clone(),
+                bookmark_shortcut_hint(&state.settings),
                 state.plugin_inspector_fields.clone(),
                 state.path.clone(),
                 selection_range(&state),
@@ -1505,7 +2141,7 @@ impl AppState {
         if let Some(label) = inspector_label {
             label.set_text(&text);
         }
-        let btext = bookmarks_text(&bookmarks, caret);
+        let btext = bookmarks_text(&bookmarks, caret, &bookmark_hint);
         if let Some(label) = bookmarks_label {
             label.set_text(&btext);
         }
@@ -1962,16 +2598,16 @@ fn inspector_text(document: Option<&Arc<std::sync::Mutex<EditableDocument>>>, ca
     out
 }
 
-fn bookmarks_text(bookmarks: &[u64], caret: u64) -> String {
+fn bookmarks_text(bookmarks: &[u64], caret: u64, hint: &str) -> String {
     if bookmarks.is_empty() {
-        return "No bookmarks.\nCtrl+B toggle, F2/Shift+F2 next/prev.".to_string();
+        return format!("No bookmarks.\n{hint}");
     }
     let mut out = String::new();
     for (i, &offset) in bookmarks.iter().enumerate() {
         let marker = if offset == caret { '>' } else { ' ' };
         out.push_str(&format!("{marker} {:>2}. 0x{:X} ({})\n", i + 1, offset, offset));
     }
-    out.push_str("Ctrl+B toggle, F2/Shift+F2 next/prev.");
+    out.push_str(hint);
     out
 }
 
@@ -3310,6 +3946,7 @@ fn build_disasm_pane(app_state: &AppState, grid: HexGrid) -> Widget {
 
     let edit_button = Button::with_label("Edit…");
     edit_button.set_tooltip_text(Some("Edit instruction at caret (Ctrl+Shift+E)"));
+    app_state.inner.borrow_mut().disasm_edit_button = Some(edit_button.clone());
 
     let status_label = Label::new(None);
     status_label.set_halign(Align::Start);
@@ -3590,7 +4227,8 @@ pub fn build_main_window_with_path(
     let bookmarks_title = Label::new(Some("Bookmarks"));
     bookmarks_title.set_halign(Align::Start);
     bookmarks_title.add_css_class("heading");
-    let bookmarks_label = Label::new(Some("No bookmarks.\nCtrl+B toggle, F2/Shift+F2 next/prev."));
+    let initial_bookmark_hint = bookmark_shortcut_hint(&app_state.inner.borrow().settings);
+    let bookmarks_label = Label::new(Some(&bookmarks_text(&[], 0, &initial_bookmark_hint)));
     bookmarks_label.set_halign(Align::Start);
     bookmarks_label.set_valign(Align::Start);
     bookmarks_label.set_selectable(true);
@@ -4391,23 +5029,7 @@ pub fn build_main_window_with_path(
 
     root.prepend(&menu_bar);
 
-    if let Some(app) = window.application() {
-        app.set_accels_for_action("win.open", &["<Primary>o"]);
-        app.set_accels_for_action("win.save", &["<Primary>s"]);
-        app.set_accels_for_action("win.save-as", &["<Primary><Shift>s"]);
-        app.set_accels_for_action("win.quit", &["<Primary>q"]);
-        app.set_accels_for_action("win.undo", &["<Primary>z"]);
-        app.set_accels_for_action("win.redo", &["<Primary>y", "<Primary><Shift>z"]);
-        app.set_accels_for_action("win.find", &["<Primary>f"]);
-        app.set_accels_for_action("win.goto", &["<Primary>g"]);
-        app.set_accels_for_action("win.find-next", &["F3"]);
-        app.set_accels_for_action("win.find-prev", &["<Shift>F3"]);
-        app.set_accels_for_action("win.bookmark-toggle", &["<Primary>b"]);
-        app.set_accels_for_action("win.bookmark-next", &["F2"]);
-        app.set_accels_for_action("win.bookmark-prev", &["<Shift>F2"]);
-        app.set_accels_for_action("win.settings", &["<Primary>comma"]);
-        app.set_accels_for_action("win.edit-instruction", &["<Primary><Shift>e"]);
-    }
+    apply_shortcut_accels(window, &app_state);
 
     if let Some(path) = initial_file {
         if let Err(error) = app_state.open_path(path, &grid) {
@@ -5270,25 +5892,77 @@ fn show_settings_dialog(window: &ApplicationWindow, app_state: AppState) {
     keys_heading.add_css_class("heading");
     keys_box.append(&keys_heading);
 
+    let keys_help = Label::new(Some(
+        "Click Change… on a shortcut and press the new key or key combination (for example Ctrl+X). Changes apply immediately and persist in settings.conf; conflicting shortcuts are rejected. Press Esc while recording to cancel.",
+    ));
+    keys_help.set_halign(Align::Start);
+    keys_help.set_xalign(0.0);
+    keys_help.set_wrap(true);
+    keys_help.add_css_class("dim-label");
+    keys_box.append(&keys_help);
+
     let keys_list = gtk::ListBox::new();
     keys_list.set_selection_mode(gtk::SelectionMode::None);
-    for (key, action) in KEYBINDINGS {
-        let row = GtkBox::new(Orientation::Horizontal, 12);
+    let key_rows: Rc<RefCell<Vec<(ShortcutAction, Label, Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let refresh_keybindings: Rc<dyn Fn()> = {
+        let rows = key_rows.clone();
+        let app = app_state.clone();
+        Rc::new(move || {
+            let settings = app.inner.borrow().settings.clone();
+            for (action, key_label, reset_button) in rows.borrow().iter() {
+                key_label.set_text(&settings.shortcut_label(*action));
+                reset_button.set_sensitive(settings.keybindings.contains_key(action.id()));
+            }
+        })
+    };
+    for def in SHORTCUT_DEFS {
+        let action = def.action;
+        let row = GtkBox::new(Orientation::Horizontal, 8);
         row.set_margin_top(4);
         row.set_margin_bottom(4);
         row.set_margin_start(6);
         row.set_margin_end(6);
-        let key_label = Label::new(Some(key));
+        let key_label = Label::new(Some(&settings.shortcut_label(action)));
         key_label.set_halign(Align::Start);
-        key_label.set_width_chars(28);
+        key_label.set_width_chars(22);
         key_label.set_xalign(0.0);
         key_label.add_css_class("monospace");
-        let action_label = Label::new(Some(action));
+        let action_label = Label::new(Some(def.label));
         action_label.set_halign(Align::Start);
         action_label.set_hexpand(true);
         action_label.set_xalign(0.0);
+        action_label.set_wrap(true);
+        let change_button = Button::with_label("Change…");
+        change_button.set_valign(Align::Center);
+        let reset_button = Button::with_label("Reset");
+        reset_button.set_valign(Align::Center);
+        reset_button.set_sensitive(settings.keybindings.contains_key(action.id()));
+        {
+            let w = window.clone();
+            let s = app_state.clone();
+            let refresh = refresh_keybindings.clone();
+            change_button.connect_clicked(move |_| {
+                show_shortcut_capture_dialog(&w, s.clone(), action, refresh.clone());
+            });
+        }
+        {
+            let w = window.clone();
+            let s = app_state.clone();
+            let refresh = refresh_keybindings.clone();
+            reset_button.connect_clicked(move |_| {
+                s.reset_shortcut_binding(action);
+                apply_shortcut_accels(&w, &s);
+                refresh();
+            });
+        }
         row.append(&key_label);
         row.append(&action_label);
+        row.append(&change_button);
+        row.append(&reset_button);
+        key_rows
+            .borrow_mut()
+            .push((action, key_label, reset_button));
         keys_list.append(&row);
     }
     let keys_scroll = ScrolledWindow::builder()
@@ -5299,12 +5973,150 @@ fn show_settings_dialog(window: &ApplicationWindow, app_state: AppState) {
         .vexpand(true)
         .build();
     keys_box.append(&keys_scroll);
+
+    let reset_all_button = Button::with_label("Reset all to defaults");
+    reset_all_button.set_halign(Align::Start);
+    {
+        let w = window.clone();
+        let s = app_state.clone();
+        let refresh = refresh_keybindings.clone();
+        reset_all_button.connect_clicked(move |_| {
+            s.reset_all_shortcut_bindings();
+            apply_shortcut_accels(&w, &s);
+            refresh();
+        });
+    }
+    keys_box.append(&reset_all_button);
+
+    let fixed_label = Label::new(Some(
+        "Fixed keys: arrows / PageUp / PageDown / Home / End move the caret (Shift extends selection or click-drag); in Edit Mode hex digits overwrite nibbles in the hex pane and printable ASCII overwrites bytes in the ASCII pane. Count is available from its button/menu.",
+    ));
+    fixed_label.set_halign(Align::Start);
+    fixed_label.set_xalign(0.0);
+    fixed_label.set_wrap(true);
+    fixed_label.add_css_class("dim-label");
+    keys_box.append(&fixed_label);
     notebook.append_page(&keys_box, Some(&Label::new(Some("Keybindings"))));
 
     content.append(&notebook);
 
     dialog.connect_response(|d, _| d.close());
     dialog.present();
+}
+
+fn show_shortcut_capture_dialog(
+    parent: &ApplicationWindow,
+    app_state: AppState,
+    action: ShortcutAction,
+    on_changed: Rc<dyn Fn()>,
+) {
+    let dialog = gtk::Dialog::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title(format!("Set Shortcut — {}", action.label()))
+        .build();
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.set_default_width(440);
+
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+
+    let heading = Label::new(Some(&format!(
+        "Press the new shortcut for “{}”",
+        action.label()
+    )));
+    heading.set_halign(Align::Start);
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    heading.add_css_class("heading");
+    content.append(&heading);
+
+    let current = app_state.inner.borrow().settings.shortcut_label(action);
+    let current_label = Label::new(Some(&format!("Current shortcut: {current}")));
+    current_label.set_halign(Align::Start);
+    current_label.set_xalign(0.0);
+    current_label.add_css_class("monospace");
+    content.append(&current_label);
+
+    let status = Label::new(Some(
+        "Waiting for a key or key combination (for example Ctrl+X). Esc cancels.",
+    ));
+    status.set_halign(Align::Start);
+    status.set_xalign(0.0);
+    status.set_wrap(true);
+    status.add_css_class("dim-label");
+    content.append(&status);
+
+    // While recording, window accelerators must not run the old action (for
+    // example pressing Ctrl+Q to rebind another command must not quit).
+    if let Some(app) = parent.application() {
+        clear_shortcut_accels_for_app(&app);
+    }
+    {
+        let parent = parent.clone();
+        let app_state = app_state.clone();
+        dialog.connect_response(move |d, _| {
+            restore_shortcut_accels(&parent, &app_state);
+            d.close();
+        });
+    }
+    {
+        let parent = parent.clone();
+        let app_state = app_state.clone();
+        dialog.connect_close_request(move |_| {
+            restore_shortcut_accels(&parent, &app_state);
+            glib::Propagation::Proceed
+        });
+    }
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let parent = parent.clone();
+        let app_state = app_state.clone();
+        let status = status.clone();
+        let on_changed = on_changed.clone();
+        let dialog_weak = dialog.downgrade();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let alt = mods.contains(gtk::gdk::ModifierType::ALT_MASK);
+            let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            let super_key = mods.contains(gtk::gdk::ModifierType::SUPER_MASK)
+                || mods.contains(gtk::gdk::ModifierType::META_MASK);
+            if key == Key::Escape && !ctrl && !alt && !shift && !super_key {
+                if let Some(dialog) = dialog_weak.upgrade() {
+                    dialog.response(ResponseType::Cancel);
+                }
+                return glib::Propagation::Stop;
+            }
+            if is_modifier_key(key) || key == Key::VoidSymbol {
+                return glib::Propagation::Stop;
+            }
+            let shortcut = Shortcut::from_event(key, mods);
+            match app_state.set_shortcut_binding(action, Some(shortcut)) {
+                Ok(()) => {
+                    apply_shortcut_accels(&parent, &app_state);
+                    on_changed();
+                    if let Some(dialog) = dialog_weak.upgrade() {
+                        dialog.response(ResponseType::Ok);
+                    }
+                }
+                Err(error) => {
+                    status.set_text(&error);
+                    status.remove_css_class("dim-label");
+                }
+            }
+            glib::Propagation::Stop
+        });
+    }
+    dialog.add_controller(keys);
+    dialog.set_focusable(true);
+    dialog.present();
+    dialog.grab_focus();
 }
 
 /// Open `destination` (`None` = the file chooser), first prompting about
@@ -5955,24 +6767,6 @@ mod imp {
                 if let Some(widget) = weak.upgrade() {
                     let state = widget.imp().app_state.borrow().as_ref().cloned();
                     if let Some(state) = state {
-                        if key == gtk::gdk::Key::semicolon
-                            && !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-                            && !mods.contains(gtk::gdk::ModifierType::ALT_MASK)
-                        {
-                            let in_ascii_edit = {
-                                let st = state.inner.borrow();
-                                st.edit_mode && st.caret_pane == super::CaretPane::Ascii
-                            };
-                            if !in_ascii_edit {
-                                let grid = super::HexGrid { widget: widget.clone() };
-                                if let Some(root) = widget.root() {
-                                    if let Ok(window) = root.downcast::<gtk::ApplicationWindow>() {
-                                        super::prompt_set_comment(&window, state.clone(), grid);
-                                        return glib::Propagation::Stop;
-                                    }
-                                }
-                            }
-                        }
                         if super::handle_key(&state, &widget, key, mods) {
                             return glib::Propagation::Stop;
                         }
@@ -6574,6 +7368,36 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
     let _ = width;
 }
 
+fn step_find_or_search(app: &AppState, grid: &HexGrid, direction: SearchDirection) {
+    let query = app
+        .inner
+        .borrow()
+        .search_entry
+        .as_ref()
+        .map(|entry| entry.text().to_string())
+        .unwrap_or_default();
+    if app.has_search_results_for(&query) {
+        app.goto_search_result(direction, grid);
+    } else {
+        let (mode, wrap) = {
+            let state = app.inner.borrow();
+            (
+                search_mode_from_combo(&state.search_mode_combo),
+                state
+                    .wrap_check
+                    .as_ref()
+                    .is_some_and(|check| check.is_active()),
+            )
+        };
+        if let Ok(pattern) = parse_search_pattern_for_mode(&query, mode) {
+            if !pattern.is_empty() {
+                app.search(pattern, grid, direction, wrap, false);
+                app.remember_search(&query);
+            }
+        }
+    }
+}
+
 fn handle_key(
     app: &AppState,
     widget: &HexGridWidget,
@@ -6583,186 +7407,197 @@ fn handle_key(
     let mut state = app.inner.borrow_mut();
     let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
     let alt = mods.contains(gtk::gdk::ModifierType::ALT_MASK);
+    let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+    let action = state
+        .settings
+        .shortcut_action_for(Shortcut::from_event(key, mods));
     if state.file_len == 0 {
-        let empty_allowed = (ctrl
-            && matches!(
-                key,
-                Key::v
-                    | Key::V
-                    | Key::z
-                    | Key::Z
-                    | Key::y
-                    | Key::Y
-                    | Key::c
-                    | Key::C
-                    | Key::b
-                    | Key::B
-            ))
-            || (!ctrl && !alt && matches!(key, Key::Delete | Key::BackSpace));
+        let empty_allowed = matches!(
+            action,
+            Some(ShortcutAction::Undo)
+                | Some(ShortcutAction::Redo)
+                | Some(ShortcutAction::RedoAlt)
+                | Some(ShortcutAction::Copy)
+                | Some(ShortcutAction::Paste)
+                | Some(ShortcutAction::BookmarkToggle)
+                | Some(ShortcutAction::Delete)
+                | Some(ShortcutAction::Backspace)
+                | Some(ShortcutAction::Comment)
+        );
         if !empty_allowed {
             return false;
         }
     }
-    if !ctrl && !alt && matches!(key, Key::Delete | Key::BackSpace) {
-        drop(state);
-        let grid = HexGrid { widget: widget.clone() };
-        let result = if key == Key::Delete {
-            app.delete_selection_or_byte(&grid)
-        } else {
-            app.zero_selection_or_byte(&grid)
-        };
-        if let Err(error) = result {
-            let st = app.inner.borrow();
-            set_status(&st, &error);
-        }
-        app.refresh_inspector();
-        return true;
-    }
+    let ascii_edit_input = state.caret_pane == CaretPane::Ascii
+        && !ctrl
+        && !alt
+        && key.to_unicode().is_some_and(|ch| (' '..='~').contains(&ch));
+    let action = if action == Some(ShortcutAction::Comment) && ascii_edit_input {
+        None
+    } else {
+        action
+    };
     let file_len = state.file_len;
     let page_size = page_rows(&state);
     let byte_column = state.caret % BYTES_PER_ROW as u64;
     let row_step = 1u64;
-    let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
 
-    if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-        match key {
-            Key::z | Key::Z => {
-                drop(state);
-                let result = if shift {
-                    app.redo(&HexGrid { widget: widget.clone() })
-                } else {
-                    app.undo(&HexGrid { widget: widget.clone() })
-                };
-                if let Err(error) = result {
-                    let state = app.inner.borrow();
-                    set_status(&state, &format!("Undo/redo failed: {error}"));
-                }
-                app.refresh_inspector();
-                return true;
+    match action {
+        Some(ShortcutAction::Delete) => {
+            drop(state);
+            let grid = HexGrid { widget: widget.clone() };
+            let result = app.delete_selection_or_byte(&grid);
+            if let Err(error) = result {
+                let st = app.inner.borrow();
+                set_status(&st, &error);
             }
-            Key::y | Key::Y => {
-                drop(state);
-                if let Err(error) = app.redo(&HexGrid { widget: widget.clone() }) {
-                    let state = app.inner.borrow();
-                    set_status(&state, &format!("Redo failed: {error}"));
-                }
-                app.refresh_inspector();
-                return true;
+            app.refresh_inspector();
+            return true;
+        }
+        Some(ShortcutAction::Backspace) => {
+            drop(state);
+            let grid = HexGrid { widget: widget.clone() };
+            let result = app.zero_selection_or_byte(&grid);
+            if let Err(error) = result {
+                let st = app.inner.borrow();
+                set_status(&st, &error);
             }
-            Key::c | Key::C => {
-                drop(state);
-                match app.copy_selection_to_clipboard(widget) {
-                    Ok(n) => {
-                        let st = app.inner.borrow();
-                        set_status(&st, &format!("Copied {n} byte(s) as hex"));
-                    }
-                    Err(err) => {
-                        let st = app.inner.borrow();
-                        set_status(&st, &format!("Copy failed: {err}"));
-                    }
-                }
-                return true;
+            app.refresh_inspector();
+            return true;
+        }
+        Some(ShortcutAction::Undo) => {
+            drop(state);
+            let result = app.undo(&HexGrid { widget: widget.clone() });
+            if let Err(error) = result {
+                let state = app.inner.borrow();
+                set_status(&state, &format!("Undo failed: {error}"));
             }
-            Key::v | Key::V => {
-                // Paste is async in GTK4; read clipboard text then plan/apply.
-                drop(state);
-                let app_for_paste = app.clone();
-                let grid = HexGrid { widget: widget.clone() };
-                let clipboard = widget.clipboard();
-                clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
-                    match result {
-                        Ok(Some(text)) => {
-                            if let Err(err) = app_for_paste.paste_hex(text.as_str(), &grid) {
-                                let st = app_for_paste.inner.borrow();
-                                set_status(&st, &format!("Paste failed: {err}"));
-                            }
-                        }
-                        Ok(None) => {
-                            let st = app_for_paste.inner.borrow();
-                            set_status(&st, "Clipboard is empty");
-                        }
-                        Err(err) => {
+            app.refresh_inspector();
+            return true;
+        }
+        Some(ShortcutAction::Redo) | Some(ShortcutAction::RedoAlt) => {
+            drop(state);
+            if let Err(error) = app.redo(&HexGrid { widget: widget.clone() }) {
+                let state = app.inner.borrow();
+                set_status(&state, &format!("Redo failed: {error}"));
+            }
+            app.refresh_inspector();
+            return true;
+        }
+        Some(ShortcutAction::Copy) => {
+            drop(state);
+            match app.copy_selection_to_clipboard(widget) {
+                Ok(n) => {
+                    let st = app.inner.borrow();
+                    set_status(&st, &format!("Copied {n} byte(s) as hex"));
+                }
+                Err(err) => {
+                    let st = app.inner.borrow();
+                    set_status(&st, &format!("Copy failed: {err}"));
+                }
+            }
+            return true;
+        }
+        Some(ShortcutAction::Paste) => {
+            // Paste is async in GTK4; read clipboard text then plan/apply.
+            drop(state);
+            let app_for_paste = app.clone();
+            let grid = HexGrid { widget: widget.clone() };
+            let clipboard = widget.clipboard();
+            clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+                match result {
+                    Ok(Some(text)) => {
+                        if let Err(err) = app_for_paste.paste_hex(text.as_str(), &grid) {
                             let st = app_for_paste.inner.borrow();
                             set_status(&st, &format!("Paste failed: {err}"));
                         }
                     }
-                });
-                return true;
-            }
-            Key::a | Key::A => {
-                // Select all.
-                state.selection_anchor = Some(0);
-                state.caret = file_len - 1;
-                let (a, b) = (0u64, file_len - 1);
-                set_status(&state, &format!("Selected 0x{a:X}..0x{b:X} ({} bytes)", b - a + 1));
-                drop(state);
-                widget.queue_draw();
-                app.refresh_inspector();
-                return true;
-            }
-            Key::b | Key::B => {
-                drop(state);
-                app.toggle_bookmark();
-                return true;
-            }
-            _ => {}
-        }
-    }
-
-    // Bookmark / search-result navigation shortcuts (grid-focused).
-    if !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-        match key {
-            Key::F2 => {
-                drop(state);
-                let dir = if shift {
-                    SearchDirection::Backward
-                } else {
-                    SearchDirection::Forward
-                };
-                app.goto_bookmark(dir, &HexGrid { widget: widget.clone() });
-                return true;
-            }
-            Key::F3 => {
-                drop(state);
-                let query = app
-                    .inner
-                    .borrow()
-                    .search_entry
-                    .as_ref()
-                    .map(|e| e.text().to_string())
-                    .unwrap_or_default();
-                let grid = HexGrid { widget: widget.clone() };
-                if app.has_search_results_for(&query) {
-                    let dir = if shift {
-                        SearchDirection::Backward
-                    } else {
-                        SearchDirection::Forward
-                    };
-                    app.goto_search_result(dir, &grid);
-                } else {
-                    let mode = search_mode_from_combo(&app.inner.borrow().search_mode_combo);
-                    let wrap = app
-                        .inner
-                        .borrow()
-                        .wrap_check
-                        .as_ref()
-                        .is_some_and(|c| c.is_active());
-                    if let Ok(pattern) = parse_search_pattern_for_mode(&query, mode) {
-                        if !pattern.is_empty() {
-                            let dir = if shift {
-                                SearchDirection::Backward
-                            } else {
-                                SearchDirection::Forward
-                            };
-                            app.search(pattern, &grid, dir, wrap, false);
-                            app.remember_search(&query);
-                        }
+                    Ok(None) => {
+                        let st = app_for_paste.inner.borrow();
+                        set_status(&st, "Clipboard is empty");
+                    }
+                    Err(err) => {
+                        let st = app_for_paste.inner.borrow();
+                        set_status(&st, &format!("Paste failed: {err}"));
                     }
                 }
-                return true;
-            }
-            _ => {}
+            });
+            return true;
         }
+        Some(ShortcutAction::SelectAll) => {
+            state.selection_anchor = Some(0);
+            state.caret = file_len - 1;
+            let (a, b) = (0u64, file_len - 1);
+            set_status(
+                &state,
+                &format!("Selected 0x{a:X}..0x{b:X} ({} bytes)", b - a + 1),
+            );
+            drop(state);
+            widget.queue_draw();
+            app.refresh_inspector();
+            return true;
+        }
+        Some(ShortcutAction::BookmarkToggle) => {
+            drop(state);
+            app.toggle_bookmark();
+            return true;
+        }
+        Some(ShortcutAction::BookmarkNext) => {
+            drop(state);
+            app.goto_bookmark(
+                SearchDirection::Forward,
+                &HexGrid { widget: widget.clone() },
+            );
+            return true;
+        }
+        Some(ShortcutAction::BookmarkPrev) => {
+            drop(state);
+            app.goto_bookmark(
+                SearchDirection::Backward,
+                &HexGrid { widget: widget.clone() },
+            );
+            return true;
+        }
+        Some(ShortcutAction::FindNext) => {
+            drop(state);
+            let grid = HexGrid { widget: widget.clone() };
+            step_find_or_search(app, &grid, SearchDirection::Forward);
+            return true;
+        }
+        Some(ShortcutAction::FindPrev) => {
+            drop(state);
+            let grid = HexGrid { widget: widget.clone() };
+            step_find_or_search(app, &grid, SearchDirection::Backward);
+            return true;
+        }
+        Some(ShortcutAction::ClearSelection) => {
+            state.highlighter = None;
+            state.selection_anchor = None;
+            set_status(
+                &state,
+                &format!("Offset 0x{:X} / {}", state.caret, state.caret),
+            );
+            drop(state);
+            widget.queue_draw();
+            app.refresh_inspector();
+            return true;
+        }
+        Some(ShortcutAction::Comment) => {
+            drop(state);
+            if let Some(root) = widget.root() {
+                if let Ok(window) = root.downcast::<ApplicationWindow>() {
+                    prompt_set_comment(
+                        &window,
+                        app.clone(),
+                        HexGrid { widget: widget.clone() },
+                    );
+                }
+            }
+            return true;
+        }
+        // Actions owned by window/menu accelerators (open, save, find, …).
+        Some(_) => return false,
+        None => {}
     }
 
     // ASCII pane: printable characters overwrite the whole byte (feature 2).
@@ -6945,10 +7780,6 @@ fn handle_key(
             }
             state.nibble_high = false;
         }
-        Key::Escape => {
-            state.highlighter = None;
-            state.selection_anchor = None;
-        }
         _ => return false,
     }
     let row = state.caret / BYTES_PER_ROW as u64;
@@ -7007,12 +7838,15 @@ mod m4_tests {
 
     #[test]
     fn bookmarks_text_marks_current_and_empty() {
-        let empty = bookmarks_text(&[], 0);
+        let hint = "Ctrl+B toggle, F2/Shift+F2 next/prev.";
+        let empty = bookmarks_text(&[], 0, hint);
         assert!(empty.contains("No bookmarks"));
-        let text = bookmarks_text(&[0x10, 0x20, 0x30], 0x20);
+        let text = bookmarks_text(&[0x10, 0x20, 0x30], 0x20, hint);
         assert!(text.contains(">  2. 0x20 (32)"));
         assert!(text.contains("   1. 0x10 (16)"));
         assert!(text.contains("Ctrl+B toggle"));
+        let custom = bookmarks_text(&[], 0, "Ctrl+X toggle, F5/F6 next/prev.");
+        assert!(custom.contains("Ctrl+X toggle"));
     }
 
     #[test]
@@ -7123,6 +7957,182 @@ mod recents_tests {
         settings.forget_recent(&existing);
         assert!(settings.existing_recent_files().is_empty());
         std::fs::remove_file(&existing).ok();
+    }
+}
+
+#[cfg(test)]
+mod keybinding_tests {
+    use super::*;
+
+    fn shortcut(text: &str) -> Shortcut {
+        Shortcut::parse(text).unwrap_or_else(|| panic!("failed to parse shortcut {text:?}"))
+    }
+
+    #[test]
+    fn shortcuts_parse_and_format_canonical_text() {
+        for (input, expected) in [
+            ("Ctrl+O", "Ctrl+O"),
+            ("ctrl+shift+s", "Ctrl+Shift+S"),
+            ("SHIFT+F3", "Shift+F3"),
+            ("Delete", "Delete"),
+            ("Backspace", "Backspace"),
+            ("Escape", "Escape"),
+            (";", ";"),
+            ("Ctrl+,", "Ctrl+,"),
+            ("Ctrl+Plus", "Ctrl+Plus"),
+            ("Alt+X", "Alt+X"),
+            ("Super+K", "Super+K"),
+        ] {
+            assert_eq!(shortcut(input).format(), expected, "input {input:?}");
+        }
+        assert_eq!(shortcut("Ctrl+Shift+S").to_gtk_accel(), "<Primary><Shift>s");
+        assert_eq!(shortcut("Ctrl+,").to_gtk_accel(), "<Primary>comma");
+        assert_eq!(shortcut(";").to_gtk_accel(), "semicolon");
+        assert_eq!(shortcut("Delete").to_gtk_accel(), "Delete");
+        assert_eq!(shortcut("Ctrl+Plus").to_gtk_accel(), "<Primary>plus");
+        assert!(Shortcut::parse("").is_none());
+        assert!(Shortcut::parse("Ctrl+").is_none());
+        assert!(Shortcut::parse("Hyper+X").is_none());
+        assert!(Shortcut::parse("Ctrl").is_none());
+        assert!(Shortcut::parse("Control_L").is_none());
+    }
+
+    #[test]
+    fn event_normalization_matches_letters_and_modifiers() {
+        use gtk::gdk::ModifierType as M;
+        let ctrl_z = shortcut("Ctrl+Z");
+        assert_eq!(
+            Shortcut::from_event(Key::z, M::CONTROL_MASK),
+            ctrl_z
+        );
+        // Keyval case follows Shift; matching still normalizes to Ctrl+Z.
+        assert_eq!(
+            Shortcut::from_event(Key::Z, M::CONTROL_MASK),
+            ctrl_z
+        );
+        let ctrl_shift_x = shortcut("Ctrl+Shift+X");
+        assert_eq!(
+            Shortcut::from_event(Key::X, M::CONTROL_MASK | M::SHIFT_MASK),
+            ctrl_shift_x
+        );
+        assert_ne!(
+            Shortcut::from_event(Key::x, M::CONTROL_MASK | M::SHIFT_MASK),
+            ctrl_z
+        );
+        assert_eq!(
+            Shortcut::from_event(Key::semicolon, M::empty()),
+            shortcut(";")
+        );
+        assert_eq!(
+            Shortcut::from_event(Key::F3, M::SHIFT_MASK),
+            shortcut("Shift+F3")
+        );
+    }
+
+    #[test]
+    fn shortcut_overrides_persist_and_resolve() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.shortcut_label(ShortcutAction::Open), "Ctrl+O");
+        assert_eq!(
+            defaults.shortcut_label(ShortcutAction::ToggleDisasm),
+            "Unassigned"
+        );
+
+        let mut settings = AppSettings::default();
+        settings.set_shortcut(ShortcutAction::Copy, Some(shortcut("Ctrl+X")));
+        settings.set_shortcut(ShortcutAction::Redo, None);
+        settings.set_shortcut(ShortcutAction::ToggleDisasm, Some(shortcut("Ctrl+D")));
+        let text = settings.to_text();
+        assert!(text.contains("keybinding.copy=Ctrl+X\n"));
+        assert!(text.contains("keybinding.redo=None\n"));
+        assert!(text.contains("keybinding.toggle-disasm=Ctrl+D\n"));
+
+        let parsed = AppSettings::from_text(&text);
+        assert_eq!(parsed, settings);
+        assert_eq!(parsed.shortcut(ShortcutAction::Copy), Some(shortcut("Ctrl+X")));
+        assert_eq!(parsed.shortcut(ShortcutAction::Redo), None);
+        assert_eq!(
+            parsed.shortcut(ShortcutAction::RedoAlt),
+            Some(shortcut("Ctrl+Shift+Z"))
+        );
+
+        // Invalid or unknown overrides are ignored and fall back to defaults.
+        let invalid = AppSettings::from_text(
+            "keybinding.open=Hyper+Q\nkeybinding.nope=Ctrl+X\nkeybinding.?=Ctrl+Y\n",
+        );
+        assert_eq!(invalid.shortcut(ShortcutAction::Open), Some(shortcut("Ctrl+O")));
+        assert!(invalid.keybindings.is_empty());
+
+        let explicit_none = AppSettings::from_text("keybinding.open=None\n");
+        assert_eq!(explicit_none.shortcut(ShortcutAction::Open), None);
+        assert_eq!(explicit_none.shortcut_label(ShortcutAction::Open), "Unassigned");
+    }
+
+    #[test]
+    fn conflict_and_action_lookup_follow_overrides() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            settings.shortcut_conflict(ShortcutAction::Open, shortcut("Ctrl+S")),
+            Some(ShortcutAction::Save)
+        );
+        assert_eq!(
+            settings.shortcut_conflict(ShortcutAction::Open, shortcut("Ctrl+X")),
+            None
+        );
+        assert_eq!(
+            settings.shortcut_action_for(shortcut("Ctrl+S")),
+            Some(ShortcutAction::Save)
+        );
+
+        settings.set_shortcut(ShortcutAction::Copy, Some(shortcut("Ctrl+X")));
+        assert_eq!(
+            settings.shortcut_action_for(shortcut("Ctrl+X")),
+            Some(ShortcutAction::Copy)
+        );
+        assert_eq!(settings.shortcut_action_for(shortcut("Ctrl+C")), None);
+        assert_eq!(
+            settings.shortcut_conflict(ShortcutAction::Save, shortcut("Ctrl+X")),
+            Some(ShortcutAction::Copy)
+        );
+    }
+
+    #[test]
+    fn window_accels_follow_overrides_and_multiple_bindings() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            window_accels_for_action(&settings, "win.open"),
+            vec!["<Primary>o"]
+        );
+        assert_eq!(
+            window_accels_for_action(&settings, "win.redo"),
+            vec!["<Primary>y", "<Primary><Shift>z"]
+        );
+        assert_eq!(
+            window_accels_for_action(&settings, "win.settings"),
+            vec!["<Primary>comma"]
+        );
+        assert!(window_accels_for_action(&settings, "win.toggle-disasm").is_empty());
+
+        settings.set_shortcut(ShortcutAction::Open, Some(shortcut("Ctrl+P")));
+        settings.set_shortcut(ShortcutAction::ToggleDisasm, Some(shortcut("Ctrl+D")));
+        settings.set_shortcut(ShortcutAction::Redo, None);
+        assert_eq!(
+            window_accels_for_action(&settings, "win.open"),
+            vec!["<Primary>p"]
+        );
+        assert_eq!(
+            window_accels_for_action(&settings, "win.toggle-disasm"),
+            vec!["<Primary>d"]
+        );
+        assert_eq!(
+            window_accels_for_action(&settings, "win.redo"),
+            vec!["<Primary><Shift>z"]
+        );
+        settings.set_shortcut(ShortcutAction::RedoAlt, Some(shortcut("Ctrl+R")));
+        assert_eq!(
+            window_accels_for_action(&settings, "win.redo"),
+            vec!["<Primary>r"]
+        );
     }
 }
 
@@ -8020,6 +9030,179 @@ mod ui_regressions {
         state.save(&grid).unwrap();
         assert!(std::fs::read(&empty_path).unwrap().is_empty());
         std::fs::remove_file(&empty_path).ok();
+
+        // 7b. Rebinding shortcuts in Settings: overrides persist, conflicts
+        //     are rejected, old keys stop firing, new chords work, and reset
+        //     restores the defaults.
+        {
+            state.open_path(path.clone(), &grid).unwrap();
+            state.inner.borrow_mut().edit_mode = true;
+            // Conflicting bindings are rejected without touching settings.
+            let conflict = state
+                .set_shortcut_binding(
+                    ShortcutAction::SelectAll,
+                    Some(Shortcut::parse("Ctrl+Z").unwrap()),
+                );
+            assert!(conflict.is_err(), "Ctrl+Z is already Undo");
+            assert_eq!(
+                state.inner.borrow().settings.shortcut(ShortcutAction::SelectAll),
+                Shortcut::parse("Ctrl+A")
+            );
+
+            // Rebind Select all from Ctrl+A to Ctrl+X (the requested example).
+            state
+                .set_shortcut_binding(
+                    ShortcutAction::SelectAll,
+                    Some(Shortcut::parse("Ctrl+X").unwrap()),
+                )
+                .unwrap();
+            {
+                let mut st = state.inner.borrow_mut();
+                st.selection_anchor = None;
+                st.caret = 0;
+            }
+            assert!(
+                !handle_key(
+                    &state,
+                    &grid.widget,
+                    gdk::Key::a,
+                    gdk::ModifierType::CONTROL_MASK
+                ),
+                "old Ctrl+A binding must stop firing"
+            );
+            assert!(state.inner.borrow().selection_anchor.is_none());
+            assert!(handle_key(
+                &state,
+                &grid.widget,
+                gdk::Key::x,
+                gdk::ModifierType::CONTROL_MASK
+            ));
+            {
+                let st = state.inner.borrow();
+                assert_eq!(st.selection_anchor, Some(0));
+                assert_eq!(st.caret, st.file_len - 1);
+            }
+            let persisted =
+                std::fs::read_to_string(config_dir.join("hexforge").join("settings.conf"))
+                    .unwrap();
+            assert!(persisted.contains("keybinding.select-all=Ctrl+X"));
+
+            // Reset removes the override and restores Ctrl+A.
+            state.reset_shortcut_binding(ShortcutAction::SelectAll);
+            assert_eq!(
+                state.inner.borrow().settings.shortcut(ShortcutAction::SelectAll),
+                Shortcut::parse("Ctrl+A")
+            );
+            state.inner.borrow_mut().selection_anchor = None;
+            assert!(!handle_key(
+                &state,
+                &grid.widget,
+                gdk::Key::x,
+                gdk::ModifierType::CONTROL_MASK
+            ));
+            assert!(handle_key(
+                &state,
+                &grid.widget,
+                gdk::Key::a,
+                gdk::ModifierType::CONTROL_MASK
+            ));
+
+            // Rebind an editing command to a chord and verify the old key is
+            // no longer handled while the new chord shrinks the document.
+            state
+                .set_shortcut_binding(
+                    ShortcutAction::Delete,
+                    Some(Shortcut::parse("Ctrl+Shift+D").unwrap()),
+                )
+                .unwrap();
+            {
+                let mut st = state.inner.borrow_mut();
+                st.selection_anchor = None;
+                st.caret = 0;
+            }
+            let before_len = state.inner.borrow().file_len;
+            assert!(!handle_key(
+                &state,
+                &grid.widget,
+                gdk::Key::Delete,
+                gdk::ModifierType::empty()
+            ));
+            assert_eq!(state.inner.borrow().file_len, before_len);
+            assert!(handle_key(
+                &state,
+                &grid.widget,
+                gdk::Key::d,
+                gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK
+            ));
+            assert_eq!(state.inner.borrow().file_len, before_len - 1);
+            state.undo(&grid).unwrap();
+            state.reset_shortcut_binding(ShortcutAction::Delete);
+
+            // Settings dialog builds with the editable keybinding rows.
+            let settings_state = AppState::new();
+            let settings_window = gtk::ApplicationWindow::builder().build();
+            let settings_root =
+                build_main_window_with_path(&settings_window, settings_state.clone(), None);
+            settings_window.set_child(Some(&settings_root));
+            settings_window.present();
+            for _ in 0..20 {
+                while glib::MainContext::default().iteration(false) {}
+            }
+            settings_window
+                .lookup_action("settings")
+                .expect("win.settings action")
+                .activate(None);
+            assert!(
+                pump_until(1000, &|| {
+                    gtk::Window::list_toplevels().iter().any(|w| {
+                        w.downcast_ref::<gtk::Dialog>()
+                            .is_some_and(|d| d.title().as_deref() == Some("Settings"))
+                    })
+                }),
+                "settings dialog did not open"
+            );
+            for toplevel in gtk::Window::list_toplevels() {
+                if toplevel
+                    .downcast_ref::<gtk::Dialog>()
+                    .is_some_and(|d| d.title().as_deref() == Some("Settings"))
+                {
+                    toplevel.downcast::<gtk::Dialog>().unwrap().response(ResponseType::Close);
+                }
+            }
+            for _ in 0..5 {
+                while glib::MainContext::default().iteration(false) {}
+            }
+            show_shortcut_capture_dialog(
+                &settings_window,
+                settings_state.clone(),
+                ShortcutAction::Open,
+                Rc::new(|| {}),
+            );
+            assert!(
+                pump_until(1000, &|| {
+                    gtk::Window::list_toplevels().iter().any(|w| {
+                        w.downcast_ref::<gtk::Dialog>().is_some_and(|d| {
+                            d.title().as_deref() == Some("Set Shortcut — Open file")
+                        })
+                    })
+                }),
+                "shortcut capture dialog did not open"
+            );
+            for toplevel in gtk::Window::list_toplevels() {
+                if toplevel.downcast_ref::<gtk::Dialog>().is_some_and(|d| {
+                    d.title().as_deref() == Some("Set Shortcut — Open file")
+                }) {
+                    toplevel
+                        .downcast::<gtk::Dialog>()
+                        .unwrap()
+                        .response(ResponseType::Cancel);
+                }
+            }
+            for _ in 0..5 {
+                while glib::MainContext::default().iteration(false) {}
+            }
+            settings_window.destroy();
+        }
 
         // 8. Disassembly pane: toggled via the View action, decodes live
         //    EditableDocument bytes off the main thread, stays aligned with

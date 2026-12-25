@@ -81,6 +81,23 @@ Item format:
 
 <!-- Move finished items here briefly with date/commit, then prune. -->
 
+- **Rebindable keyboard shortcuts in Settings** — 2026-12-25 (this commit).
+  Settings → Keybindings rows now have Change… (records any key/combination
+  via `Shortcut::parse`/`from_event`, rejects conflicts, disables app
+  accelerators while recording) and Reset/Reset all. Overrides persist as
+  `keybinding.<action>=...` in `settings.conf` and drive both GTK window/menu
+  accelerators and grid `handle_key` dispatch. Acceptance:
+  `cargo test --workspace` passed (32 hexcore, 24 hexdisasm, 48 hexforge
+  including 5 keybinding unit tests); display-dependent
+  `ui_regressions::keys_and_selection_band` under
+  `GDK_BACKEND=x11 xvfb-run -a cargo test -p hexforge` passed (48, covering
+  Ctrl+A→Ctrl+X rebinding, conflict rejection, persistence, old-key
+  deactivation, Delete rebinding, Reset, and Settings/capture dialog smoke);
+  `cargo clippy --workspace --all-targets -- -D warnings` passed; Xvfb GUI
+  smoke with an opened fixture stayed alive through the 10s timeout (exit
+  124, no panic; only pre-existing GTK/Mesa warnings). Real-desktop
+  interaction remains in Now.
+
 - **Size-changing editing (paste insert/overflow, Backspace zero-fill,
   Delete shrink, 512 MiB growth ceiling)** — 2026-12-25 (this commit).
   Acceptance: `cargo test --workspace` passed (32 hexcore including

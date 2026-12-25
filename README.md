@@ -19,6 +19,7 @@ A fast Linux GUI hex editor. Rust workspace with a GTK4 front end and a GUI-inde
 - **512 MiB growth ceiling** — edits that would grow a document beyond `MAX_DOCUMENT_SIZE` (512 MiB) are rejected atomically with a clear error. Files already larger than the ceiling can still be opened, edited and shrunk, but cannot grow past their original length.
 - **Files up to 512 MiB** — bounded 64 KiB page cache with `mmap` + `pread`.
 - **Undo/redo** — piece-table splice history with an 8 MiB soft budget that always keeps the newest transaction; `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`.
+- **Rebindable shortcuts** — Settings → Keybindings lets you record a new key or key combination (for example `Ctrl+X`) for each action, rejects conflicting bindings, and persists overrides as `keybinding.<action>=...` in `settings.conf`; Reset/Reset all restores the defaults. Existing configs keep working unchanged.
 - **Search** — `memchr`/`memmem` with parallel chunked scanning, bounded Count result navigation, and cooperative cancellation.
 - **Plugin system** — out-of-process JSON-over-stdio plugins (Python, Rust, Go, etc.). Plugin edit proposals are host-validated and remain overwrite-only.
 - **Inspector and bookmarks** — decoded byte values, selection status, bookmarks (`Ctrl+B`, `F2` / `Shift+F2`).
