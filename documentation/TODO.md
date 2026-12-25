@@ -76,11 +76,6 @@ Item format:
 - [ ] **Crash/diagnostic export** that redacts filenames by default.
       Acceptance: export contains no absolute paths by default; covered
       by a test or a documented manual check.
-- [ ] **Assembling (edit assembly)** — text→bytes encode path behind an
-      "edit instruction" command, applied as a size-changing splice and
-      undoable. Acceptance: round-trip decode→edit→assemble→overwrite
-      test plus a negative control (length-changing edit updates the
-      document).
 
 ## Done
 
@@ -128,6 +123,24 @@ Item format:
   invalid-sweep/gas-syntax/ELF/PE/unknown); `cargo clippy --workspace
   --all-targets -- -D warnings` passed; `cargo test --workspace` passed
   (41 GTK + core). No GUI yet — the disassembly pane is the next phase.
+- **Assembling (`hexdisasm` phase 3, edit instruction)** — 2026-12-25
+  (this commit): `hexdisasm::assemble(text, ip, bitness, syntax)` encodes
+  x86/x64 text through `iced-x86` `Encoder` across NASM/Intel/AT&T syntaxes
+  (register/immediate/memory/RIP-relative operands, branches with
+  short/near selection, string ops, prefixes), with errors for invalid or
+  unsupported forms. GUI: disassembly pane "Edit…" button and
+  Edit → Edit Instruction… / `win.edit-instruction` (`Ctrl+Shift+E`) open a
+  dialog prefilled from the instruction at the caret; Assemble splices the
+  result as a size-changing, undoable edit and re-decodes live document
+  bytes; errors stay in the dialog without touching the document.
+  Acceptance: `cargo test --workspace` passed (24 `hexdisasm` including
+  decode→edit→assemble round-trips across all three syntaxes and
+  16/32/64-bit modes, plus `hexforge`/`hexcore`);
+  `xvfb-run -a cargo test -p hexforge` passed (43, including the assembling
+  grow/shrink/undo/redo dialog scenario); negative control (truncating the
+  assembled bytes in the splice path) made the length-changing test fail and
+  restoring it passed; `cargo clippy --workspace --all-targets -- -D
+  warnings` passed (only pre-existing `package.tags` manifest warnings).
 - **Disassembly view (`hexdisasm` phase 2)** — 2026-12-25 (this commit):
   synchronized disassembly pane in the outer vertical `GtkPaned` (toggle
   via header "Disasm" button or View → Toggle Disassembly), hidden by

@@ -165,8 +165,21 @@ pub fn disassemble(
         let bytes = rest.get(..len).unwrap_or(rest).to_vec();
         let (mnemonic, operands) = match syntax {
             Syntax::Nasm => format_parts(&mut NasmFormatter::new(), &instruction),
-            Syntax::Intel => format_parts(&mut IntelFormatter::new(), &instruction),
-            Syntax::Gas => format_parts(&mut GasFormatter::new(), &instruction),
+            Syntax::Intel => {
+                // Render RIP-relative addresses as `[rip+disp]` rather than a
+                // bare absolute address, so the text can be reassembled (the
+                // assembler would otherwise read it as an absolute memory
+                // operand). NASM already renders these reassemblably as
+                // `[rel target]`; GAS uses `disp(%rip)`.
+                let mut formatter = IntelFormatter::new();
+                formatter.options_mut().set_rip_relative_addresses(true);
+                format_parts(&mut formatter, &instruction)
+            }
+            Syntax::Gas => {
+                let mut formatter = GasFormatter::new();
+                formatter.options_mut().set_rip_relative_addresses(true);
+                format_parts(&mut formatter, &instruction)
+            }
         };
         let flow = flow_control(&instruction);
         let target = branch_target(&instruction, flow);

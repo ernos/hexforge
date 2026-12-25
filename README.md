@@ -24,7 +24,8 @@ A fast Linux GUI hex editor. Rust workspace with a GTK4 front end and a GUI-inde
 - **Inspector and bookmarks** — decoded byte values, selection status, bookmarks (`Ctrl+B`, `F2` / `Shift+F2`).
 - **Atomic save** — same-directory temp file, fsync, device/inode/mtime/ctime verification, rename. **Save As…** (`Ctrl+Shift+S`) writes a copy to another file and retargets the document.
 - **Recent files** — File → Recents lists recently opened files (most recent first, deduplicated) and reopens one on selection; entries whose files are gone drop out. Persisted in `settings.conf`.
-- **Disassembly pane** — toggle a synchronized x86/x64 disassembly view from the header “Disasm” button or View → Toggle Disassembly. It decodes live document bytes (including unsaved edits) off the main thread, highlights the current instruction, syncs clicks and caret movement with the hex grid, follows direct branch/call targets with Enter, re-anchors when the hex grid scrolls, and offers Auto/16/32/64-bit and NASM/Intel/AT&T selectors with ELF/PE detection (assembling is not yet supported).
+- **Disassembly pane** — toggle a synchronized x86/x64 disassembly view from the header “Disasm” button or View → Toggle Disassembly. It decodes live document bytes (including unsaved edits) off the main thread, highlights the current instruction, syncs clicks and caret movement with the hex grid, follows direct branch/call targets with Enter, re-anchors when the hex grid scrolls, and offers Auto/16/32/64-bit and NASM/Intel/AT&T selectors with ELF/PE detection.
+- **Edit instruction (assembling)** — with the disassembly pane open in Edit Mode, click the pane's “Edit…” button, choose Edit → Edit Instruction…, or press `Ctrl+Shift+E` to edit the instruction at the caret in a dialog. Assemble encodes the text (NASM/Intel/AT&T and x86-16/32/64 matching the pane) and splices it over the old instruction bytes as a size-changing, undoable edit; invalid input is reported in the dialog without changing the document.
 
 ---
 
@@ -39,8 +40,9 @@ crates/
 │   ├── search.rs     # Parallel search with chunk-boundary carry
 │   ├── format.rs     # Row formatter (hex + ASCII + byte classification)
 │   └── bin/bench.rs  # Headless microbenchmarks
-├── hexdisasm/        # GUI-independent x86/x64 disassembler (iced-x86)
+├── hexdisasm/        # GUI-independent x86/x64 disassembler/assembler (iced-x86)
 │   ├── decode.rs     # Instruction decode + Intel/NASM/AT&T formatting
+│   ├── assemble.rs   # Text→bytes encoding (legacy x86/x64, three syntaxes)
 │   └── detect.rs     # ELF/PE header detection (auto bitness)
 └── hexforge/           # GTK4 application (`-p hexforge`)
     ├── main.rs       # Entry point, args, self-test
@@ -138,6 +140,7 @@ See **[PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)** for full protocol spec an
 | Plugin edits validated by host | Bounds-checked, edit-mode gated before touching document |
 | Hex grid / disassembly synchronisation | Disassembly decodes a visible 4096-byte window on a worker from live `EditableDocument::read_at` (never disk); generation-guarded callbacks; grid scroll re-anchors disassembly to the top row |
 | Themes cover disassembly | Disassembly snapshot colours come from the active XML theme (foreground + selection-range/caret highlight) |
+| Instruction edits go through `splice` | Edit Instruction assembles via `hexdisasm::assemble`, then splices size-changing and undoable; view-mode gated, stale/epoch checked, errors leave the document unchanged |
 | GTK 4.0 APIs only | Ubuntu 22.04 ships GTK 4.6; no 4.12+ conveniences |
 | Minimal dependencies | Core: `memchr`, `memmap2`, `rayon`, `libc` |
 

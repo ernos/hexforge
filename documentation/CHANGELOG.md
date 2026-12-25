@@ -25,6 +25,15 @@ the crate versions in `crates/*/Cargo.toml` (there are no git tags yet).
 
 ### Added
 
+- Assembling / edit instruction (`TODO.md` assembling item): use the
+  disassembly pane's "Edit…" button, Edit → Edit Instruction…, or
+  `Ctrl+Shift+E` to edit the instruction at the caret in a dialog. The
+  entered text (NASM, Intel, or AT&T syntax matching the pane selector and
+  effective bitness) is encoded by `hexdisasm::assemble` and spliced over
+  the old instruction bytes; length-changing edits shift the rest of the
+  file, are undoable/redoable, and immediately re-decode from live document
+  bytes. Invalid or unsupported instructions show an error in the dialog
+  and leave the document unchanged.
 - Synchronized x86/x64 disassembly pane (`TODO.md` disassembly view item):
   toggle it from the header "Disasm" button or View → Toggle Disassembly.
   It decodes a visible 4096-byte window of live document bytes on a worker

@@ -303,6 +303,7 @@ struct DocumentState {
     disasm_enabled: bool,
     disasm_syntax: Syntax,
     disasm_bitness_override: Option<Bitness>,
+    disasm_effective_bitness: Bitness,
     disasm_lines: Vec<DisasmLine>,
     disasm_top_line: u64,
     disasm_generation: u64,
@@ -371,6 +372,7 @@ impl AppState {
                 disasm_enabled: false,
                 disasm_syntax: Syntax::Nasm,
                 disasm_bitness_override: None,
+                disasm_effective_bitness: Bitness::Bits64,
                 disasm_lines: Vec::new(),
                 disasm_top_line: 0,
                 disasm_generation: 0,
@@ -1980,6 +1982,9 @@ struct DisasmLine {
     len: usize,
     flow: FlowControl,
     target: Option<u64>,
+    /// Rendered instruction text without the address/bytes columns, used to
+    /// prefill the edit-instruction dialog.
+    asm: String,
     text: String,
 }
 
@@ -1990,6 +1995,13 @@ fn disasm_line(inst: &DecodedInstruction) -> DisasmLine {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(" ");
+    let asm = if inst.invalid {
+        String::new()
+    } else if inst.operands.is_empty() {
+        inst.mnemonic.clone()
+    } else {
+        format!("{} {}", inst.mnemonic, inst.operands)
+    };
     let text = if inst.invalid {
         format!(
             "{:08X}  {:<width$}  (bad)",
@@ -1998,16 +2010,11 @@ fn disasm_line(inst: &DecodedInstruction) -> DisasmLine {
             width = DISASM_BYTES_COL_WIDTH
         )
     } else {
-        let m = if inst.operands.is_empty() {
-            inst.mnemonic.clone()
-        } else {
-            format!("{} {}", inst.mnemonic, inst.operands)
-        };
         format!(
             "{:08X}  {:<width$}  {}",
             inst.offset,
             bytes,
-            m,
+            asm,
             width = DISASM_BYTES_COL_WIDTH
         )
     };
@@ -2016,6 +2023,7 @@ fn disasm_line(inst: &DecodedInstruction) -> DisasmLine {
         len: inst.len,
         flow: inst.flow,
         target: inst.target,
+        asm,
         text,
     }
 }
@@ -2147,10 +2155,11 @@ impl AppState {
             return;
         }
 
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(Vec<DisasmLine>, String), String>>();
+        let (tx, rx) =
+            std::sync::mpsc::channel::<Result<(Vec<DisasmLine>, String, Bitness), String>>();
         let doc = document.expect("file open implies document");
         thread::spawn(move || {
-            let result = (|| -> Result<(Vec<DisasmLine>, String), String> {
+            let result = (|| -> Result<(Vec<DisasmLine>, String, Bitness), String> {
                 let mut header = [0u8; 64];
                 let header_len = {
                     let d = doc.lock().map_err(|_| "document lock poisoned".to_string())?;
@@ -2182,7 +2191,7 @@ impl AppState {
                     (None, None) => "default",
                 };
                 let summary = format!("{name} ({mode}) · {} instructions", lines.len());
-                Ok((lines, summary))
+                Ok((lines, summary, bitness))
             })();
             let _ = tx.send(result);
         });
@@ -2193,13 +2202,14 @@ impl AppState {
         let app = self.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
             match rx.try_recv() {
-                Ok(Ok((lines, summary))) => {
+                Ok(Ok((lines, summary, effective_bitness))) => {
                     let current_caret = {
                         let mut st = app.inner.borrow_mut();
                         if st.disasm_generation != generation {
                             return glib::ControlFlow::Break;
                         }
                         st.disasm_lines = lines;
+                        st.disasm_effective_bitness = effective_bitness;
                         st.disasm_cache = Some((epoch, start, end, bcode, scode));
                         if let Some(label) = &st.disasm_label {
                             label.set_text(&summary);
@@ -2779,6 +2789,97 @@ impl AppState {
         Ok(())
     }
 
+    /// Instruction covering the caret, as `(offset, byte_len, rendered_text)`.
+    fn current_disasm_instruction(&self) -> Result<(u64, u64, String), String> {
+        let state = self.inner.borrow();
+        if state.file_len == 0 || state.document.is_none() {
+            return Err("Open a file first".into());
+        }
+        if !state.disasm_enabled {
+            return Err("Show the disassembly pane to edit an instruction".into());
+        }
+        let line = state
+            .disasm_lines
+            .iter()
+            .find(|l| state.caret >= l.offset && state.caret < l.offset + l.len as u64)
+            .or_else(|| {
+                disasm_line_index(&state.disasm_lines, state.caret)
+                    .and_then(|idx| state.disasm_lines.get(idx))
+            })
+            .ok_or_else(|| "No decoded instruction at the caret".to_string())?;
+        if line.asm.is_empty() {
+            return Err("Instruction at the caret is undecodable".into());
+        }
+        Ok((line.offset, line.len as u64, line.asm.clone()))
+    }
+
+    /// Assemble `text` at the caret instruction and splice the resulting bytes
+    /// over the old instruction. Size-changing and undoable through `splice`.
+    fn edit_instruction(&self, grid: &HexGrid, text: &str) -> Result<usize, String> {
+        let (document, epoch, offset, remove_len, bitness, syntax) = {
+            let state = self.inner.borrow();
+            if !state.edit_mode {
+                return Err("View mode: enable Edit Mode to edit instructions".into());
+            }
+            let (offset, remove_len, _) = self.current_disasm_instruction()?;
+            (
+                state.document.clone().ok_or("Open a file first")?,
+                state.document_epoch,
+                offset,
+                remove_len,
+                state.disasm_effective_bitness,
+                state.disasm_syntax,
+            )
+        };
+        let bytes = hexdisasm::assemble(text, offset, bitness, syntax)
+            .map_err(|e| format!("Assembly failed: {e}"))?;
+        if bytes.is_empty() {
+            return Err("Assembly produced no bytes".into());
+        }
+        let inserted_len = bytes.len() as u64;
+        let mut state = self.inner.borrow_mut();
+        if !state.edit_mode {
+            return Err("View mode: enable Edit Mode to edit instructions".into());
+        }
+        if state.document_epoch != epoch {
+            return Err("Document changed while editing the instruction".into());
+        }
+        if remove_len != inserted_len {
+            Self::cancel_active_search(&mut state);
+        }
+        let outcome = {
+            let mut document = document
+                .lock()
+                .map_err(|_| "Document lock poisoned".to_string())?;
+            document
+                .splice(offset, remove_len, &bytes)
+                .map_err(|e| e.to_string())?
+        };
+        state.caret = offset.min(outcome.new_len.saturating_sub(1));
+        state.selection_anchor = None;
+        state.nibble_high = true;
+        Self::after_document_change(
+            &mut state,
+            outcome.old_len,
+            outcome.new_len,
+            Some((offset, remove_len, inserted_len)),
+        );
+        set_status(
+            &state,
+            &format!(
+                "Assembled {inserted_len} byte(s) at 0x{offset:X} ({remove_len} -> {inserted_len} byte(s), length {})",
+                outcome.new_len
+            ),
+        );
+        drop(state);
+        grid.widget.queue_draw();
+        self.refresh_inspector();
+        self.refresh_result_label();
+        self.refresh_plugin_annotations(grid);
+        self.refresh_disassembly();
+        Ok(bytes.len())
+    }
+
     fn delete_selection_or_byte(&self, grid: &HexGrid) -> Result<(), String> {
         let mut state = self.inner.borrow_mut();
         if !state.edit_mode {
@@ -3115,7 +3216,7 @@ fn make_sidebar_paned(
 /// scrollbar). The pane decodes the visible hex window on a worker thread; the
 /// returned widget is the paned's end child and is hidden until the user
 /// toggles it on.
-fn build_disasm_pane(app_state: &AppState) -> Widget {
+fn build_disasm_pane(app_state: &AppState, grid: HexGrid) -> Widget {
     let boxw = GtkBox::new(Orientation::Vertical, 0);
 
     let header = GtkBox::new(Orientation::Horizontal, 8);
@@ -3143,6 +3244,9 @@ fn build_disasm_pane(app_state: &AppState) -> Widget {
     syntax_combo.set_active_id(Some("nasm"));
     syntax_combo.set_tooltip_text(Some("Assembly syntax"));
 
+    let edit_button = Button::with_label("Edit…");
+    edit_button.set_tooltip_text(Some("Edit instruction at caret (Ctrl+Shift+E)"));
+
     let status_label = Label::new(None);
     status_label.set_halign(Align::Start);
     status_label.set_hexpand(true);
@@ -3152,7 +3256,20 @@ fn build_disasm_pane(app_state: &AppState) -> Widget {
     header.append(&title);
     header.append(&bitness_combo);
     header.append(&syntax_combo);
+    header.append(&edit_button);
     header.append(&status_label);
+
+    {
+        let app = app_state.clone();
+        let grid = grid.clone();
+        edit_button.connect_clicked(move |button| {
+            if let Some(root) = button.root() {
+                if let Ok(window) = root.downcast::<ApplicationWindow>() {
+                    show_edit_instruction_dialog(&window, app.clone(), grid.clone());
+                }
+            }
+        });
+    }
 
     let scrollbar = gtk::Scrollbar::new(Orientation::Vertical, None::<&gtk::Adjustment>);
     let adjustment = scrollbar.adjustment();
@@ -3478,7 +3595,7 @@ pub fn build_main_window_with_path(
     }
 
     // Disassembly pane (hidden by default), shown below the hex grid.
-    let disasm_box = build_disasm_pane(&app_state);
+    let disasm_box = build_disasm_pane(&app_state, grid.clone());
     disasm_box.set_visible(false);
     let outer = gtk::Paned::new(Orientation::Vertical);
     outer.set_wide_handle(true);
@@ -3896,6 +4013,7 @@ pub fn build_main_window_with_path(
     let edit_menu = gio::Menu::new();
     edit_menu.append(Some("Undo"), Some("win.undo"));
     edit_menu.append(Some("Redo"), Some("win.redo"));
+    edit_menu.append(Some("Edit Instruction…"), Some("win.edit-instruction"));
     edit_menu.append(Some("Copy"), Some("hex.copy"));
     edit_menu.append(Some("Paste"), Some("hex.paste"));
     edit_menu.append(Some("Find"), Some("win.find"));
@@ -4134,6 +4252,15 @@ pub fn build_main_window_with_path(
     });
     window.add_action(&act_toggle_disasm);
 
+    let act_edit_instruction = gio::SimpleAction::new("edit-instruction", None);
+    let w = window.clone();
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_edit_instruction.connect_activate(move |_, _| {
+        show_edit_instruction_dialog(&w, s.clone(), g.clone());
+    });
+    window.add_action(&act_edit_instruction);
+
     let act_plugin_commands = gio::SimpleAction::new("plugin-commands", None);
     let w = window.clone();
     let s = app_state.clone();
@@ -4215,6 +4342,7 @@ pub fn build_main_window_with_path(
         app.set_accels_for_action("win.bookmark-next", &["F2"]);
         app.set_accels_for_action("win.bookmark-prev", &["<Shift>F2"]);
         app.set_accels_for_action("win.settings", &["<Primary>comma"]);
+        app.set_accels_for_action("win.edit-instruction", &["<Primary><Shift>e"]);
     }
 
     if let Some(path) = initial_file {
@@ -4227,6 +4355,81 @@ pub fn build_main_window_with_path(
 
     grid.widget.grab_focus();
     root.upcast()
+}
+
+fn show_edit_instruction_dialog(window: &ApplicationWindow, app_state: AppState, grid: HexGrid) {
+    let (offset, len, asm) = match app_state.current_disasm_instruction() {
+        Ok(info) => info,
+        Err(err) => {
+            let st = app_state.inner.borrow();
+            set_status(&st, &err);
+            return;
+        }
+    };
+    let (bitness_label, syntax_label) = {
+        let st = app_state.inner.borrow();
+        let bitness = match st.disasm_effective_bitness {
+            Bitness::Bits16 => "16-bit",
+            Bitness::Bits32 => "32-bit",
+            Bitness::Bits64 => "64-bit",
+        };
+        let syntax = match st.disasm_syntax {
+            Syntax::Nasm => "NASM",
+            Syntax::Intel => "Intel",
+            Syntax::Gas => "AT&T",
+        };
+        (bitness, syntax)
+    };
+    let dialog = gtk::Dialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Edit Instruction")
+        .build();
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Assemble", ResponseType::Ok);
+    dialog.set_default_response(ResponseType::Ok);
+    dialog.set_default_width(480);
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    let info = Label::new(Some(&format!(
+        "0x{offset:X} · {len} byte(s) · x86-{bitness_label} · {syntax_label} syntax"
+    )));
+    info.set_halign(Align::Start);
+    info.add_css_class("dim-label");
+    content.append(&info);
+    let entry = Entry::builder()
+        .text(&asm)
+        .activates_default(true)
+        .hexpand(true)
+        .build();
+    content.append(&entry);
+    let error_label = Label::new(None);
+    error_label.set_halign(Align::Start);
+    error_label.set_wrap(true);
+    error_label.add_css_class("dim-label");
+    content.append(&error_label);
+
+    let app = app_state.clone();
+    let grid_c = grid.clone();
+    let entry_c = entry.clone();
+    let error_c = error_label.clone();
+    dialog.connect_response(move |d, response| {
+        if response == ResponseType::Ok {
+            let text = entry_c.text().to_string();
+            match app.edit_instruction(&grid_c, &text) {
+                Ok(_) => d.close(),
+                Err(err) => error_c.set_text(&err),
+            }
+        } else {
+            d.close();
+        }
+    });
+    dialog.present();
+    entry.grab_focus();
 }
 
 fn show_plugin_commands_dialog(window: &ApplicationWindow, app_state: AppState, grid: HexGrid) {
@@ -8016,6 +8219,226 @@ mod ui_regressions {
             disasm_window.destroy();
             std::fs::remove_file(&code_path).ok();
             std::fs::remove_file(&elf_path).ok();
+        }
+
+        // 9. Assembling (Phase 3): edit the instruction at the caret through
+        //    the "edit instruction" command/dialog, splice the assembled bytes
+        //    (size-changing and undoable), refresh from live document bytes,
+        //    and reject invalid input without touching the document.
+        {
+            let asm_path = std::env::temp_dir().join(format!(
+                "hexforge-asm-{}.bin",
+                std::process::id()
+            ));
+            let mut fixture = vec![0x90u8; 64];
+            fixture[0..3].copy_from_slice(&[0x48, 0x89, 0xD8]); // mov rax, rbx
+            fixture[4] = 0xC3; // ret
+            std::fs::write(&asm_path, &fixture).unwrap();
+
+            let asm_state = AppState::new();
+            let asm_window = gtk::ApplicationWindow::builder().build();
+            asm_window.set_default_size(1000, 640);
+            let asm_root = build_main_window_with_path(
+                &asm_window,
+                asm_state.clone(),
+                Some(asm_path.clone()),
+            );
+            asm_window.set_child(Some(&asm_root));
+            asm_window.present();
+            for _ in 0..20 {
+                while glib::MainContext::default().iteration(false) {}
+            }
+            let asm_grid = HexGrid::new(asm_state.clone());
+            {
+                let mut st = asm_state.inner.borrow_mut();
+                st.edit_mode = true;
+                st.caret = 0;
+            }
+            asm_state
+                .inner
+                .borrow()
+                .disasm_widget
+                .clone()
+                .unwrap()
+                .queue_draw();
+            // Open the pane via the window action so the real toggle runs.
+            asm_window
+                .lookup_action("toggle-disasm")
+                .expect("disasm toggle")
+                .activate(None);
+            assert!(
+                pump_until(3000, &|| {
+                    let st = asm_state.inner.borrow();
+                    st.disasm_enabled
+                        && st
+                            .disasm_lines
+                            .first()
+                            .is_some_and(|l| l.offset == 0 && l.len == 3)
+                }),
+                "assembling fixture did not decode"
+            );
+            assert_eq!(
+                asm_state.current_disasm_instruction().unwrap(),
+                (0, 3, "mov rax,rbx".to_string())
+            );
+            let read_live = |app: &AppState| -> Vec<u8> {
+                let (document, len) = {
+                    let st = app.inner.borrow();
+                    (st.document.clone().unwrap(), st.file_len)
+                };
+                let mut bytes = vec![0u8; len as usize];
+                let doc = document.lock().unwrap();
+                let n = doc.read_at(0, &mut bytes).unwrap();
+                bytes.truncate(n);
+                bytes
+            };
+
+            // View mode blocks assembling.
+            asm_state.inner.borrow_mut().edit_mode = false;
+            assert!(asm_state.edit_instruction(&asm_grid, "nop").is_err());
+            assert_eq!(read_live(&asm_state).len(), 64);
+            asm_state.inner.borrow_mut().edit_mode = true;
+
+            // The window exposes the command and its menu entry.
+            let edit_action = asm_window
+                .lookup_action("edit-instruction")
+                .expect("win.edit-instruction action");
+            edit_action.activate(None);
+            assert!(
+                pump_until(1000, &|| {
+                    gtk::Window::list_toplevels().iter().any(|w| {
+                        w.downcast_ref::<gtk::Dialog>()
+                            .is_some_and(|d| d.title().as_deref() == Some("Edit Instruction"))
+                    })
+                }),
+                "edit-instruction dialog did not open"
+            );
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .find_map(|w| {
+                    w.downcast::<gtk::Dialog>()
+                        .ok()
+                        .filter(|d| d.title().as_deref() == Some("Edit Instruction"))
+                })
+                .expect("edit instruction dialog");
+            fn find_entry(root: &Widget) -> Option<Entry> {
+                if let Some(entry) = root.downcast_ref::<Entry>() {
+                    return Some(entry.clone());
+                }
+                let mut child = root.first_child();
+                while let Some(widget) = child {
+                    if let Some(found) = find_entry(&widget) {
+                        return Some(found);
+                    }
+                    child = widget.next_sibling();
+                }
+                None
+            }
+            let entry = find_entry(dialog.upcast_ref::<Widget>()).expect("dialog entry");
+            assert_eq!(entry.text().as_str(), "mov rax,rbx");
+
+            // Invalid assembly reports an error in the dialog and leaves the
+            // document and the dialog untouched.
+            entry.set_text("frobnicate");
+            dialog.response(ResponseType::Ok);
+            for _ in 0..5 {
+                while glib::MainContext::default().iteration(false) {}
+            }
+            assert_eq!(read_live(&asm_state).len(), 64);
+            assert!(dialog.is_visible(), "dialog must stay open on error");
+            assert_eq!(asm_state.inner.borrow().file_len, 64);
+
+            // Length-changing edit through the dialog: grow the 3-byte mov
+            // into a 10-byte mov imm64.
+            entry.set_text("mov rax, 1122334455667788h");
+            dialog.response(ResponseType::Ok);
+            assert!(
+                pump_until(2000, &|| asm_state.inner.borrow().file_len == 71),
+                "dialog assemble did not grow the document"
+            );
+            assert!(
+                !gtk::Window::list_toplevels()
+                    .iter()
+                    .any(|w| w.downcast_ref::<gtk::Dialog>()
+                        .is_some_and(|d| d.title().as_deref() == Some("Edit Instruction"))),
+                "dialog must close after a successful assemble"
+            );
+            let grown = read_live(&asm_state);
+            assert_eq!(
+                &grown[0..10],
+                &[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+            );
+            assert_eq!(grown[10], 0x90, "following bytes shift by the grown size");
+            assert_eq!(grown[11], 0xC3);
+            assert_eq!(
+                std::fs::read(&asm_path).unwrap(),
+                fixture,
+                "assembling edits in memory, not the disk file"
+            );
+            assert_eq!(asm_state.inner.borrow().caret, 0);
+            assert!(asm_state.inner.borrow().document.as_ref().unwrap().lock().unwrap().is_dirty());
+            assert!(
+                pump_until(3000, &|| {
+                    asm_state
+                        .inner
+                        .borrow()
+                        .disasm_lines
+                        .first()
+                        .is_some_and(|l| l.offset == 0 && l.len == 10)
+                }),
+                "disassembly did not re-decode the assembled instruction"
+            );
+
+            // Undo restores the old instruction and length; redo re-applies.
+            asm_state.undo(&asm_grid).unwrap();
+            {
+                let st = asm_state.inner.borrow();
+                assert_eq!(st.file_len, 64);
+                assert_eq!(&read_live(&asm_state)[0..3], &[0x48, 0x89, 0xD8]);
+            }
+            asm_state.redo(&asm_grid).unwrap();
+            assert_eq!(asm_state.inner.borrow().file_len, 71);
+            assert!(
+                pump_until(3000, &|| {
+                    asm_state
+                        .inner
+                        .borrow()
+                        .disasm_lines
+                        .first()
+                        .is_some_and(|l| l.offset == 0 && l.len == 10)
+                }),
+                "redo did not re-decode"
+            );
+
+            // Shrinking edit: replace the 10-byte mov with a 1-byte nop.
+            asm_state.inner.borrow_mut().caret = 0;
+            assert_eq!(
+                asm_state.edit_instruction(&asm_grid, "nop").unwrap(),
+                1
+            );
+            {
+                let st = asm_state.inner.borrow();
+                assert_eq!(st.file_len, 62);
+                assert!(st.disasm_lines.is_empty(), "edit invalidates decoded lines");
+            }
+            let shrunk = read_live(&asm_state);
+            assert_eq!(&shrunk[0..3], &[0x90, 0x90, 0xC3]);
+            assert!(pump_until(3000, &|| {
+                asm_state
+                    .inner
+                    .borrow()
+                    .disasm_lines
+                    .first()
+                    .is_some_and(|l| l.offset == 0 && l.len == 1)
+            }));
+
+            // Undo the shrink and the grow back to the original fixture.
+            asm_state.undo(&asm_grid).unwrap();
+            asm_state.undo(&asm_grid).unwrap();
+            assert_eq!(read_live(&asm_state), fixture);
+
+            asm_window.destroy();
+            std::fs::remove_file(&asm_path).ok();
         }
 
         match previous_config_home {
