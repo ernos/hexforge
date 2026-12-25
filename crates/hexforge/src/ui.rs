@@ -15,6 +15,7 @@ use gtk::{
     Label, Orientation, PolicyType, ResponseType, ScrolledWindow, Separator, Widget,
 };
 use hexcore::{classify, ByteSource, EditableDocument, SearchEngine};
+use hexdisasm::{Bitness, DecodedInstruction, FlowControl, Format, Syntax};
 
  use crate::plugin;
 use crate::plugin::{PluginAnnotation, PluginCommandContext, PluginHandle, PluginInvocationResult, PluginManager, PluginSettings};
@@ -36,6 +37,13 @@ const TOP_PAD: f32 = 8.0;
 const MONO_FONT: &str = "Monospace 10";
 const SEARCH_RESULT_CAP: usize = 4096;
 const MAX_RECENT_FILES: usize = 10;
+/// Bytes decoded ahead from the first visible hex row. The disassembly pane
+/// only ever requests this visible-region window, never the whole file.
+const DISASM_WINDOW_BYTES: u64 = 4096;
+/// Vertical spacing of one disassembly line in the pane.
+const DISASM_LINE_HEIGHT: f32 = 20.0;
+/// Width of the bytes column in a disassembly line (fits an 8-byte instruction).
+const DISASM_BYTES_COL_WIDTH: usize = 23;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AppSettings {
@@ -292,6 +300,16 @@ struct DocumentState {
     worker_generation: u64,
     cancel: Option<Arc<AtomicBool>>,
     recents_menu: Option<gio::Menu>,
+    disasm_enabled: bool,
+    disasm_syntax: Syntax,
+    disasm_bitness_override: Option<Bitness>,
+    disasm_lines: Vec<DisasmLine>,
+    disasm_top_line: u64,
+    disasm_generation: u64,
+    disasm_cache: Option<(u64, u64, u64, u8, u8)>,
+    disasm_label: Option<Label>,
+    disasm_widget: Option<DisasmWidget>,
+    disasm_adjustment: Option<gtk::Adjustment>,
 }
 
 impl AppState {
@@ -350,6 +368,16 @@ impl AppState {
                 worker_generation: 0,
                 cancel: None,
                 recents_menu: None,
+                disasm_enabled: false,
+                disasm_syntax: Syntax::Nasm,
+                disasm_bitness_override: None,
+                disasm_lines: Vec::new(),
+                disasm_top_line: 0,
+                disasm_generation: 0,
+                disasm_cache: None,
+                disasm_label: None,
+                disasm_widget: None,
+                disasm_adjustment: None,
             })),
         }
     }
@@ -394,6 +422,9 @@ impl AppState {
         }
         self.apply_current_theme();
         if let Some(widget) = self.inner.borrow().grid_widget.clone() {
+            widget.queue_draw();
+        }
+        if let Some(widget) = self.inner.borrow().disasm_widget.clone() {
             widget.queue_draw();
         }
     }
@@ -474,6 +505,15 @@ impl AppState {
         // Any document mutation invalidates deferred paste dialogs, even a
         // same-length edit inside the selection.
         state.document_epoch = state.document_epoch.wrapping_add(1);
+        // Any byte change invalidates the decoded disassembly; discard stale
+        // lines and in-flight decodes (their generation no longer matches).
+        state.disasm_generation = state.disasm_generation.wrapping_add(1);
+        state.disasm_lines.clear();
+        state.disasm_cache = None;
+        state.disasm_top_line = 0;
+        if let Some(widget) = &state.disasm_widget {
+            widget.queue_draw();
+        }
         if old_len != new_len {
             state.search_results.clear();
             state.search_result_index = 0;
@@ -722,6 +762,10 @@ impl AppState {
             }
             state.document = Some(Arc::new(std::sync::Mutex::new(document)));
             state.document_epoch = state.document_epoch.wrapping_add(1);
+            state.disasm_generation = state.disasm_generation.wrapping_add(1);
+            state.disasm_lines.clear();
+            state.disasm_cache = None;
+            state.disasm_top_line = 0;
             state.path = Some(path.clone());
             // Record successful opens for File -> Recents. Canonicalize so
             // the same file opened via a relative path, symlink, or `.`
@@ -1035,17 +1079,21 @@ fn connect_scroll_adjustment(state: &AppState, adjustment: &gtk::Adjustment, gri
     let widget = grid.widget.clone();
     let grid_clone = grid.clone();
     adjustment.connect_value_changed(move |adjustment| {
-        let changed = if let Ok(mut state) = inner.try_borrow_mut() {
-            let new_top = adjustment.value().max(0.0) as u64;
-            let changed = state.top_row != new_top;
-            state.top_row = new_top;
-            changed
-        } else {
-            false
+        let Ok(mut state) = inner.try_borrow_mut() else {
+            // `set_value` was called programmatically while the state was
+            // borrowed; the caller has already updated `top_row` and will
+            // refresh the dependent views itself.
+            widget.queue_draw();
+            return;
         };
+        let new_top = adjustment.value().max(0.0) as u64;
+        let changed = state.top_row != new_top;
+        state.top_row = new_top;
+        drop(state);
         widget.queue_draw();
         if changed {
             app.refresh_plugin_annotations(&grid_clone);
+            app.refresh_disassembly_viewport();
         }
     });
 }
@@ -1419,10 +1467,14 @@ impl AppState {
         }
         drop(state);
         grid.widget.queue_draw();
+        // The adjustment callback skips while `inner` is borrowed, so refresh
+        // the viewport-anchored disassembly window explicitly here.
+        self.refresh_disassembly_viewport();
     }
 
     fn refresh_inspector(&self) {
         self.refresh_inspector_with_plugins();
+        self.refresh_disassembly();
     }
 
     fn refresh_inspector_with_plugins(&self) {
@@ -1919,6 +1971,415 @@ fn bookmarks_text(bookmarks: &[u64], caret: u64) -> String {
     }
     out.push_str("Ctrl+B toggle, F2/Shift+F2 next/prev.");
     out
+}
+
+/// One rendered disassembly line in the pane.
+#[derive(Clone, Debug)]
+struct DisasmLine {
+    offset: u64,
+    len: usize,
+    flow: FlowControl,
+    target: Option<u64>,
+    text: String,
+}
+
+fn disasm_line(inst: &DecodedInstruction) -> DisasmLine {
+    let bytes = inst
+        .bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = if inst.invalid {
+        format!(
+            "{:08X}  {:<width$}  (bad)",
+            inst.offset,
+            bytes,
+            width = DISASM_BYTES_COL_WIDTH
+        )
+    } else {
+        let m = if inst.operands.is_empty() {
+            inst.mnemonic.clone()
+        } else {
+            format!("{} {}", inst.mnemonic, inst.operands)
+        };
+        format!(
+            "{:08X}  {:<width$}  {}",
+            inst.offset,
+            bytes,
+            m,
+            width = DISASM_BYTES_COL_WIDTH
+        )
+    };
+    DisasmLine {
+        offset: inst.offset,
+        len: inst.len,
+        flow: inst.flow,
+        target: inst.target,
+        text,
+    }
+}
+
+fn bitness_code(bitness: Option<Bitness>) -> u8 {
+    match bitness {
+        Some(Bitness::Bits16) => 16,
+        Some(Bitness::Bits32) => 32,
+        Some(Bitness::Bits64) => 64,
+        None => 0,
+    }
+}
+
+fn syntax_code(syntax: Syntax) -> u8 {
+    match syntax {
+        Syntax::Nasm => 0,
+        Syntax::Intel => 1,
+        Syntax::Gas => 2,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DisasmSync {
+    Caret,
+    Viewport,
+}
+
+/// Find the instruction line containing `offset`, falling back to the last
+/// line that starts at or before it (for positions past the decoded bytes).
+fn disasm_line_index(lines: &[DisasmLine], offset: u64) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    if let Some(index) = lines
+        .iter()
+        .position(|l| offset >= l.offset && offset < l.offset + l.len as u64)
+    {
+        return Some(index);
+    }
+    lines.partition_point(|l| l.offset <= offset).checked_sub(1)
+}
+
+impl AppState {
+    /// Decode (or re-centre) the disassembly pane for the current caret.
+    fn refresh_disassembly(&self) {
+        self.refresh_disassembly_with(DisasmSync::Caret);
+    }
+
+    /// Decode the disassembly pane for the visible hex viewport (hex scroll).
+    fn refresh_disassembly_viewport(&self) {
+        self.refresh_disassembly_with(DisasmSync::Viewport);
+    }
+
+    /// Decode the visible window starting at the first visible hex row.
+    ///
+    /// Runs off the GTK main thread: reads live document bytes via `read_at`,
+    /// auto-detects bitness from the ELF/PE header when no override is set,
+    /// decodes at most `DISASM_WINDOW_BYTES` bytes, and applies the result
+    /// through a `glib::timeout_add_local` poll guarded by `disasm_generation`.
+    /// `sync` decides whether the pane follows the caret or restarts at the
+    /// viewport's first row.
+    fn refresh_disassembly_with(&self, sync: DisasmSync) {
+        let (document, caret, file_len, top_row, enabled, widget, epoch, syntax, bitness_override) = {
+            let state = self.inner.borrow();
+            (
+                state.document.clone(),
+                state.caret,
+                state.file_len,
+                state.top_row,
+                state.disasm_enabled,
+                state.disasm_widget.clone(),
+                state.document_epoch,
+                state.disasm_syntax,
+                state.disasm_bitness_override,
+            )
+        };
+        let Some(widget) = widget else {
+            return;
+        };
+        // Cancel any in-flight decode. Every request increments the generation,
+        // including cache hits, so a stale worker can never repopulate the
+        // pane after a newer request has been served from cache.
+        let generation = {
+            let mut st = self.inner.borrow_mut();
+            st.disasm_generation = st.disasm_generation.wrapping_add(1);
+            st.disasm_generation
+        };
+        if !enabled || file_len == 0 || document.is_none() {
+            let mut st = self.inner.borrow_mut();
+            st.disasm_lines.clear();
+            st.disasm_cache = None;
+            st.disasm_top_line = 0;
+            if let Some(label) = &st.disasm_label {
+                label.set_text("");
+            }
+            if let Some(adj) = &st.disasm_adjustment {
+                adj.configure(0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+            }
+            drop(st);
+            widget.queue_draw();
+            return;
+        }
+
+        let start = top_row
+            .saturating_mul(BYTES_PER_ROW as u64)
+            .min(file_len.saturating_sub(1));
+        let end = start.saturating_add(DISASM_WINDOW_BYTES).min(file_len);
+        let bcode = bitness_code(bitness_override);
+        let scode = syntax_code(syntax);
+
+        let cached = {
+            let st = self.inner.borrow();
+            matches!(
+                st.disasm_cache,
+                Some((e, s, en, b, sy))
+                    if e == epoch
+                        && s == start
+                        && en == end
+                        && b == bcode
+                        && sy == scode
+                        && !st.disasm_lines.is_empty()
+            )
+        };
+        if cached {
+            match sync {
+                DisasmSync::Caret => self.disasm_ensure_caret_visible(caret),
+                DisasmSync::Viewport => self.disasm_set_top(0),
+            }
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(Vec<DisasmLine>, String), String>>();
+        let doc = document.expect("file open implies document");
+        thread::spawn(move || {
+            let result = (|| -> Result<(Vec<DisasmLine>, String), String> {
+                let mut header = [0u8; 64];
+                let header_len = {
+                    let d = doc.lock().map_err(|_| "document lock poisoned".to_string())?;
+                    d.read_at(0, &mut header).map_err(|e| e.to_string())?
+                };
+                let detected = hexdisasm::detect(&header[..header_len]);
+                let bitness = bitness_override
+                    .or_else(|| detected.map(|d| d.bitness))
+                    .unwrap_or(Bitness::Bits64);
+                let mut bytes = vec![0u8; (end - start) as usize];
+                let n = {
+                    let d = doc.lock().map_err(|_| "document lock poisoned".to_string())?;
+                    d.read_at(start, &mut bytes).map_err(|e| e.to_string())?
+                };
+                bytes.truncate(n);
+                let insts = hexdisasm::disassemble(&bytes, start, bitness, syntax);
+                let lines: Vec<DisasmLine> = insts.iter().map(disasm_line).collect();
+                let name = match bitness {
+                    Bitness::Bits16 => "x86-16",
+                    Bitness::Bits32 => "x86-32",
+                    Bitness::Bits64 => "x86-64",
+                };
+                let mode = match (bitness_override, detected) {
+                    (Some(_), _) => "manual",
+                    (None, Some(d)) => match d.format {
+                        Format::Elf => "auto ELF",
+                        Format::Pe => "auto PE",
+                    },
+                    (None, None) => "default",
+                };
+                let summary = format!("{name} ({mode}) · {} instructions", lines.len());
+                Ok((lines, summary))
+            })();
+            let _ = tx.send(result);
+        });
+        if let Some(label) = &self.inner.borrow().disasm_label {
+            label.set_text("Decoding…");
+        }
+
+        let app = self.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            match rx.try_recv() {
+                Ok(Ok((lines, summary))) => {
+                    let current_caret = {
+                        let mut st = app.inner.borrow_mut();
+                        if st.disasm_generation != generation {
+                            return glib::ControlFlow::Break;
+                        }
+                        st.disasm_lines = lines;
+                        st.disasm_cache = Some((epoch, start, end, bcode, scode));
+                        if let Some(label) = &st.disasm_label {
+                            label.set_text(&summary);
+                        }
+                        st.caret
+                    };
+                    match sync {
+                        DisasmSync::Caret => app.disasm_recenter(current_caret),
+                        DisasmSync::Viewport => app.disasm_set_top(0),
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    let st = app.inner.borrow();
+                    if st.disasm_generation != generation {
+                        return glib::ControlFlow::Break;
+                    }
+                    if let Some(label) = &st.disasm_label {
+                        label.set_text(&format!("disassembly: {err}"));
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    fn disasm_page_lines(&self, widget: &DisasmWidget) -> u64 {
+        (widget.height().max(0) as f32 / DISASM_LINE_HEIGHT)
+            .floor()
+            .max(1.0) as u64
+    }
+
+    /// Set the first visible disassembly line and update the pane scrollbar.
+    fn disasm_set_top(&self, top: u64) {
+        let (line_count, widget, adjustment) = {
+            let st = self.inner.borrow();
+            (
+                st.disasm_lines.len() as u64,
+                st.disasm_widget.clone(),
+                st.disasm_adjustment.clone(),
+            )
+        };
+        let Some(widget) = widget else { return };
+        let page = self.disasm_page_lines(&widget);
+        let upper = line_count.max(1) as f64;
+        let p = (page as f64).min(upper);
+        let value = (top as f64).min((upper - p).max(0.0));
+        {
+            let mut st = self.inner.borrow_mut();
+            st.disasm_top_line = value as u64;
+        }
+        if let Some(adj) = &adjustment {
+            adj.configure(value, 0.0, upper, 1.0, p, p);
+        }
+        widget.queue_draw();
+    }
+
+    /// Centre the disassembly view on the instruction containing `caret`.
+    fn disasm_recenter(&self, caret: u64) {
+        let idx = {
+            let st = self.inner.borrow();
+            disasm_line_index(&st.disasm_lines, caret)
+        };
+        let Some(idx) = idx else {
+            self.disasm_set_top(0);
+            return;
+        };
+        let Some(widget) = self.inner.borrow().disasm_widget.clone() else {
+            return;
+        };
+        let page = self.disasm_page_lines(&widget);
+        self.disasm_set_top((idx as u64).saturating_sub(page / 2));
+    }
+
+    /// Keep the caret's instruction visible without moving the view when it
+    /// already is (caret movement inside a cached decode window).
+    fn disasm_ensure_caret_visible(&self, caret: u64) {
+        let (widget, idx, top) = {
+            let st = self.inner.borrow();
+            (
+                st.disasm_widget.clone(),
+                disasm_line_index(&st.disasm_lines, caret),
+                st.disasm_top_line,
+            )
+        };
+        let Some(widget) = widget else { return };
+        let Some(idx) = idx else {
+            widget.queue_draw();
+            return;
+        };
+        let page = self.disasm_page_lines(&widget);
+        let idx = idx as u64;
+        if idx < top || idx >= top.saturating_add(page) {
+            self.disasm_set_top(idx.saturating_sub(page / 2));
+        } else {
+            widget.queue_draw();
+        }
+    }
+
+    /// Scroll the disassembly pane by `direction` pages (mouse wheel).
+    fn disasm_scroll_pages(&self, direction: f64) {
+        let adjustment = {
+            let st = self.inner.borrow();
+            st.disasm_adjustment.clone()
+        };
+        let Some(adj) = adjustment else { return };
+        let line_count = {
+            let st = self.inner.borrow();
+            st.disasm_lines.len() as f64
+        };
+        if line_count == 0.0 {
+            return;
+        }
+        let page = adj.page_size().max(1.0);
+        let max_top = (line_count - page).max(0.0);
+        let next = if direction < 0.0 {
+            (adj.value() - page).max(0.0)
+        } else if direction > 0.0 {
+            (adj.value() + page).min(max_top)
+        } else {
+            return;
+        };
+        adj.set_value(next);
+    }
+
+    /// Move the hex caret to `offset` and reveal it (click in the disassembly).
+    fn disasm_follow_caret(&self, offset: u64) {
+        let mut st = self.inner.borrow_mut();
+        if st.file_len == 0 {
+            return;
+        }
+        st.caret = offset.min(st.file_len - 1);
+        st.selection_anchor = None;
+        let row = st.caret / BYTES_PER_ROW as u64;
+        let visible = page_rows(&st);
+        if row < st.top_row {
+            st.top_row = row;
+        } else if row >= st.top_row.saturating_add(visible) {
+            st.top_row = row.saturating_sub(visible.saturating_sub(1));
+        }
+        if let Some(adj) = &st.adjustment {
+            adj.set_value(st.top_row as f64);
+        }
+        set_status(&st, &format!("Offset 0x{:X} ({})", st.caret, st.caret));
+        drop(st);
+        if let Some(w) = self.inner.borrow().grid_widget.clone() {
+            w.queue_draw();
+        }
+        self.refresh_inspector();
+    }
+
+    /// Line index of the instruction currently containing the caret.
+    fn disasm_line_index_for_caret(&self) -> usize {
+        let st = self.inner.borrow();
+        let caret = st.caret;
+        st.disasm_lines
+            .iter()
+            .position(|l| caret >= l.offset && caret < l.offset + l.len as u64)
+            .unwrap_or(0)
+    }
+
+    /// Follow a direct branch/call to its target (Enter in the disassembly).
+    fn disasm_follow_target(&self, line_index: usize) {
+        let line = {
+            let st = self.inner.borrow();
+            st.disasm_lines.get(line_index).cloned()
+        };
+        if let Some(line) = line {
+            if matches!(
+                line.flow,
+                FlowControl::Branch | FlowControl::ConditionalBranch | FlowControl::Call
+            ) {
+                if let Some(target) = line.target {
+                    self.disasm_follow_caret(target);
+                }
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -2650,6 +3111,157 @@ fn make_sidebar_paned(
     (paned, state)
 }
 
+/// Build the disassembly pane (header selectors + `DisasmWidget` with its own
+/// scrollbar). The pane decodes the visible hex window on a worker thread; the
+/// returned widget is the paned's end child and is hidden until the user
+/// toggles it on.
+fn build_disasm_pane(app_state: &AppState) -> Widget {
+    let boxw = GtkBox::new(Orientation::Vertical, 0);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    header.set_margin_start(10);
+    header.set_margin_end(10);
+    header.set_margin_top(4);
+    header.set_margin_bottom(4);
+
+    let title = Label::new(Some("Disassembly"));
+    title.set_halign(Align::Start);
+    title.add_css_class("heading");
+
+    let bitness_combo = gtk::ComboBoxText::new();
+    bitness_combo.append(Some("auto"), "Auto");
+    bitness_combo.append(Some("16"), "16-bit");
+    bitness_combo.append(Some("32"), "32-bit");
+    bitness_combo.append(Some("64"), "64-bit");
+    bitness_combo.set_active_id(Some("auto"));
+    bitness_combo.set_tooltip_text(Some("Decode mode (Auto detects x86 ELF/PE)"));
+
+    let syntax_combo = gtk::ComboBoxText::new();
+    syntax_combo.append(Some("nasm"), "NASM");
+    syntax_combo.append(Some("intel"), "Intel");
+    syntax_combo.append(Some("gas"), "AT&T");
+    syntax_combo.set_active_id(Some("nasm"));
+    syntax_combo.set_tooltip_text(Some("Assembly syntax"));
+
+    let status_label = Label::new(None);
+    status_label.set_halign(Align::Start);
+    status_label.set_hexpand(true);
+    status_label.add_css_class("dim-label");
+    status_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+
+    header.append(&title);
+    header.append(&bitness_combo);
+    header.append(&syntax_combo);
+    header.append(&status_label);
+
+    let scrollbar = gtk::Scrollbar::new(Orientation::Vertical, None::<&gtk::Adjustment>);
+    let adjustment = scrollbar.adjustment();
+
+    let disasm_widget = disasm_imp::DisasmWidget::create(app_state.clone());
+    disasm_widget.set_hexpand(true);
+    disasm_widget.set_vexpand(true);
+
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Automatic)
+        .vscrollbar_policy(PolicyType::Never)
+        .propagate_natural_width(false)
+        .propagate_natural_height(false)
+        .min_content_width(200)
+        .child(&disasm_widget)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+
+    let row = GtkBox::new(Orientation::Horizontal, 0);
+    row.append(&scroll);
+    row.append(&scrollbar);
+
+    boxw.append(&header);
+    boxw.append(&Separator::new(Orientation::Horizontal));
+    boxw.append(&row);
+
+    {
+        let mut state = app_state.inner.borrow_mut();
+        state.disasm_label = Some(status_label.clone());
+        state.disasm_widget = Some(disasm_widget.clone());
+        state.disasm_adjustment = Some(adjustment.clone());
+    }
+
+    // Disasm scrollbar: keep `disasm_top_line` in sync.
+    {
+        let inner = app_state.inner.clone();
+        let widget = disasm_widget.clone();
+        adjustment.connect_value_changed(move |adj| {
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                st.disasm_top_line = adj.value().max(0.0) as u64;
+                drop(st);
+                widget.queue_draw();
+            }
+        });
+    }
+
+    // Mouse-wheel scroll within the disassembly pane.
+    {
+        let app = app_state.clone();
+        let scroll_controller =
+            gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        scroll_controller.connect_scroll(move |_, _dx, dy| {
+            if dy == 0.0 {
+                return glib::Propagation::Proceed;
+            }
+            app.disasm_scroll_pages(dy);
+            glib::Propagation::Stop
+        });
+        disasm_widget.add_controller(scroll_controller);
+    }
+
+    // Re-centre the caret instruction when the pane is (re)sized.
+    {
+        let app = app_state.clone();
+        disasm_widget.connect_notify_local(Some("height"), move |_widget, _| {
+            let caret = app.inner.borrow().caret;
+            app.disasm_ensure_caret_visible(caret);
+        });
+    }
+
+    // Bitness / syntax selectors.
+    {
+        let app = app_state.clone();
+        bitness_combo.connect_changed(move |combo| {
+            let bitness = match combo.active_id().as_deref() {
+                Some("16") => Some(Bitness::Bits16),
+                Some("32") => Some(Bitness::Bits32),
+                Some("64") => Some(Bitness::Bits64),
+                _ => None,
+            };
+            {
+                let mut st = app.inner.borrow_mut();
+                st.disasm_bitness_override = bitness;
+                st.disasm_cache = None;
+            }
+            app.refresh_disassembly();
+        });
+    }
+    {
+        let app = app_state.clone();
+        syntax_combo.connect_changed(move |combo| {
+            let syntax = match combo.active_id().as_deref() {
+                Some("intel") => Syntax::Intel,
+                Some("gas") => Syntax::Gas,
+                _ => Syntax::Nasm,
+            };
+            {
+                let mut st = app.inner.borrow_mut();
+                st.disasm_syntax = syntax;
+                st.disasm_cache = None;
+            }
+            app.refresh_disassembly();
+        });
+    }
+
+    boxw.upcast()
+}
+
 pub fn build_main_window_with_path(
     window: &ApplicationWindow,
     app_state: AppState,
@@ -2722,6 +3334,10 @@ pub fn build_main_window_with_path(
     sidebar_toggle.set_active(true);
     sidebar_toggle.set_tooltip_text(Some("Show/hide inspector sidebar"));
 
+    let disasm_toggle = gtk::ToggleButton::with_label("Disasm");
+    disasm_toggle.set_active(false);
+    disasm_toggle.set_tooltip_text(Some("Show/hide the disassembly pane"));
+
     header.append(&open_button);
     header.append(&save_button);
     header.append(&save_as_button);
@@ -2731,6 +3347,7 @@ pub fn build_main_window_with_path(
     header.append(&title_label);
     header.append(&goto_entry);
     header.append(&sidebar_toggle);
+    header.append(&disasm_toggle);
 
     let search_bar = GtkBox::new(Orientation::Horizontal, 8);
     search_bar.set_margin_start(10);
@@ -2860,6 +3477,50 @@ pub fn build_main_window_with_path(
         });
     }
 
+    // Disassembly pane (hidden by default), shown below the hex grid.
+    let disasm_box = build_disasm_pane(&app_state);
+    disasm_box.set_visible(false);
+    let outer = gtk::Paned::new(Orientation::Vertical);
+    outer.set_wide_handle(true);
+    outer.set_resize_start_child(true);
+    outer.set_resize_end_child(false);
+    outer.set_shrink_start_child(false);
+    outer.set_shrink_end_child(true);
+    outer.set_start_child(Some(&content));
+    outer.set_end_child(Some(&disasm_box));
+    outer.set_vexpand(true);
+
+    {
+        let app_for_disasm = app_state.clone();
+        let box_for_disasm = disasm_box.clone();
+        let paned_for_disasm = outer.clone();
+        disasm_toggle.connect_toggled(move |btn| {
+            let enabled = btn.is_active();
+            box_for_disasm.set_visible(enabled);
+            if enabled {
+                let weak = paned_for_disasm.downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(paned) = weak.upgrade() {
+                        let total = paned.height();
+                        if total > 0 {
+                            let min_end = 80.min(total / 3);
+                            let pos = (total * 3 / 5)
+                                .max(120)
+                                .min(total.saturating_sub(min_end).max(1));
+                            paned.set_position(pos);
+                        }
+                    }
+                });
+            }
+            {
+                let mut st = app_for_disasm.inner.borrow_mut();
+                st.disasm_enabled = enabled;
+                st.disasm_cache = None;
+            }
+            app_for_disasm.refresh_disassembly();
+        });
+    }
+
     let status = Label::new(Some("Ready — open a file to begin"));
     status.set_halign(Align::Start);
     status.set_margin_start(10);
@@ -2871,7 +3532,7 @@ pub fn build_main_window_with_path(
     root.append(&header);
     root.append(&search_bar);
     root.append(&Separator::new(Orientation::Horizontal));
-    root.append(&content);
+    root.append(&outer);
     root.append(&Separator::new(Orientation::Horizontal));
     root.append(&status);
 
@@ -3244,6 +3905,7 @@ pub fn build_main_window_with_path(
 
     let view_menu = gio::Menu::new();
     view_menu.append(Some("Go to Offset"), Some("win.goto"));
+    view_menu.append(Some("Toggle Disassembly"), Some("win.toggle-disasm"));
     view_menu.append(Some("Toggle Bookmark"), Some("win.bookmark-toggle"));
     view_menu.append(Some("Next Bookmark"), Some("win.bookmark-next"));
     view_menu.append(Some("Previous Bookmark"), Some("win.bookmark-prev"));
@@ -3464,6 +4126,13 @@ pub fn build_main_window_with_path(
         show_settings_dialog(&w, s.clone());
     });
     window.add_action(&act_settings);
+
+    let act_toggle_disasm = gio::SimpleAction::new("toggle-disasm", None);
+    let disasm_btn = disasm_toggle.clone();
+    act_toggle_disasm.connect_activate(move |_, _| {
+        disasm_btn.set_active(!disasm_btn.is_active());
+    });
+    window.add_action(&act_toggle_disasm);
 
     let act_plugin_commands = gio::SimpleAction::new("plugin-commands", None);
     let w = window.clone();
@@ -5047,6 +5716,175 @@ glib::wrapper! {
     pub struct HexGridWidget(ObjectSubclass<imp::HexGridWidget>) @extends Widget, @implements gtk::Buildable, gtk::ConstraintTarget;
 }
 
+mod disasm_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct DisasmWidget {
+        pub app_state: RefCell<Option<AppState>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for DisasmWidget {
+        const NAME: &'static str = "HexForgeDisasm";
+        type Type = super::DisasmWidget;
+        type ParentType = gtk::Widget;
+        type Interfaces = (gtk::Buildable,);
+    }
+
+    impl ObjectImpl for DisasmWidget {}
+
+    impl gtk::subclass::buildable::BuildableImpl for DisasmWidget {}
+
+    impl WidgetImpl for DisasmWidget {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            match orientation {
+                gtk::Orientation::Horizontal => (300, 900, -1, -1),
+                gtk::Orientation::Vertical => (80, 200, -1, -1),
+                _ => unreachable!(),
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let widget = self.obj();
+            let width = widget.width().max(1) as f32;
+            let height = widget.height().max(1) as f32;
+            let rect = gtk::graphene::Rect::new(0.0, 0.0, width, height);
+            snapshot.push_clip(&rect);
+            let state = self.app_state.borrow();
+            let bg = state
+                .as_ref()
+                .map(|app| app.inner.borrow().theme.background.to_gdk())
+                .unwrap_or_else(|| {
+                    widget
+                        .style_context()
+                        .lookup_color("theme_bg_color")
+                        .unwrap_or(gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0))
+                });
+            snapshot.append_color(&bg, &rect);
+            if let Some(app) = state.as_ref() {
+                super::snapshot_disasm(&widget, snapshot, app);
+            }
+            snapshot.pop();
+        }
+    }
+
+    impl DisasmWidget {
+        pub fn create(state: AppState) -> super::DisasmWidget {
+            let widget: super::DisasmWidget = glib::Object::new();
+            *widget.imp().app_state.borrow_mut() = Some(state.clone());
+
+            let click = gtk::GestureClick::new();
+            let weak = widget.downgrade();
+            click.connect_pressed(move |_, _, _, y| {
+                if let Some(widget) = weak.upgrade() {
+                    widget.grab_focus();
+                    let state = widget.imp().app_state.borrow().as_ref().cloned();
+                    if let Some(state) = state {
+                        super::handle_disasm_click(&state, y as f32);
+                    }
+                }
+            });
+            widget.add_controller(click);
+
+            // Enter follows a direct branch/call to its target; other keys
+            // fall through to the hex grid navigation so clicking the pane
+            // does not strand keyboard navigation.
+            let keys = gtk::EventControllerKey::new();
+            let weak_keys = widget.downgrade();
+            keys.connect_key_pressed(move |_, key, _, mods| {
+                let Some(widget) = weak_keys.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let Some(state) = widget.imp().app_state.borrow().as_ref().cloned() else {
+                    return glib::Propagation::Proceed;
+                };
+                if (key == gtk::gdk::Key::Return || key == gtk::gdk::Key::KP_Enter)
+                    && !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    let idx = state.disasm_line_index_for_caret();
+                    state.disasm_follow_target(idx);
+                    return glib::Propagation::Stop;
+                }
+                let grid_widget = state.inner.borrow().grid_widget.clone();
+                if let Some(grid_widget) = grid_widget {
+                    if super::handle_key(&state, &grid_widget, key, mods) {
+                        grid_widget.queue_draw();
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            widget.add_controller(keys);
+
+            widget.set_focusable(true);
+            widget
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct DisasmWidget(ObjectSubclass<disasm_imp::DisasmWidget>) @extends Widget, @implements gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// Render the decoded instruction lines of the disassembly pane.
+fn snapshot_disasm(widget: &DisasmWidget, snapshot: &gtk::Snapshot, app: &AppState) {
+    let state = app.inner.borrow();
+    let height = widget.height().max(1) as f32;
+    let theme = &state.theme;
+    let fg = theme.foreground.to_gdk();
+    let caret_bg = theme.caret.to_gdk();
+    let line_bg = theme.selection_range.to_gdk();
+    let font = mono_font_description();
+    let layout = widget.create_pango_layout(None);
+    layout.set_font_description(Some(&font));
+    let visible = (height / DISASM_LINE_HEIGHT).floor() as u64 + 1;
+    let top = state.disasm_top_line;
+    let caret = state.caret;
+    let caret_idx = state
+        .disasm_lines
+        .iter()
+        .position(|l| caret >= l.offset && caret < l.offset + l.len as u64);
+
+    for i in 0..visible {
+        let idx = top.saturating_add(i);
+        let Some(line) = state.disasm_lines.get(idx as usize) else {
+            break;
+        };
+        let y = DISASM_LINE_HEIGHT * i as f32;
+        let is_caret = caret_idx == Some(idx as usize);
+        if is_caret {
+            let rect = gtk::graphene::Rect::new(
+                0.0,
+                y + 1.0,
+                widget.width().max(1) as f32,
+                DISASM_LINE_HEIGHT - 2.0,
+            );
+            snapshot.append_color(&line_bg, &rect);
+            let accent = gtk::graphene::Rect::new(0.0, y + 1.0, 3.0, DISASM_LINE_HEIGHT - 2.0);
+            snapshot.append_color(&caret_bg, &accent);
+        }
+        layout.set_text(&line.text);
+        snapshot.save();
+        snapshot.translate(&gtk::graphene::Point::new(LEFT_PAD, y));
+        snapshot.append_layout(&layout, &fg);
+        snapshot.restore();
+    }
+}
+
+/// Map a click's y coordinate to a disassembly line and move the hex caret.
+fn handle_disasm_click(app: &AppState, y: f32) {
+    let offset = {
+        let st = app.inner.borrow();
+        let idx = (y / DISASM_LINE_HEIGHT).floor() as u64 + st.disasm_top_line;
+        st.disasm_lines.get(idx as usize).map(|l| l.offset)
+    };
+    if let Some(offset) = offset {
+        app.disasm_follow_caret(offset);
+    }
+}
+
 /// Horizontal geometry of the hex and ASCII columns, measured from the font the
 /// grid actually draws with. The glyph advance is not an integer, so a
 /// hard-coded cell width drifts across the row: by the last column the
@@ -5976,9 +6814,93 @@ mod recents_tests {
 }
 
 #[cfg(test)]
+mod disasm_tests {
+    use super::*;
+
+    #[test]
+    fn disasm_line_formats_offsets_bytes_and_invalid() {
+        let insts = hexdisasm::disassemble(
+            &[0x90, 0xEB, 0x02, 0xFF],
+            0x1000,
+            Bitness::Bits64,
+            Syntax::Nasm,
+        );
+        let lines: Vec<DisasmLine> = insts.iter().map(disasm_line).collect();
+        assert_eq!(lines[0].offset, 0x1000);
+        assert_eq!(lines[0].len, 1);
+        assert!(lines[0].text.contains("00001000"));
+        assert!(lines[0].text.contains("90"));
+        assert!(lines[0].text.contains("nop"));
+        assert_eq!(lines[1].offset, 0x1001);
+        assert_eq!(lines[1].flow, FlowControl::Branch);
+        assert_eq!(lines[1].target, Some(0x1005));
+        let bad = lines.iter().find(|l| l.offset == 0x1003).unwrap();
+        assert_eq!(bad.len, 1);
+        assert!(bad.text.contains("FF"));
+        assert!(bad.text.contains("(bad)"));
+    }
+
+    #[test]
+    fn disasm_line_index_maps_offsets_to_instructions() {
+        let insts = hexdisasm::disassemble(
+            &[0x48, 0x31, 0xC0, 0x90],
+            0,
+            Bitness::Bits64,
+            Syntax::Nasm,
+        );
+        let lines: Vec<DisasmLine> = insts.iter().map(disasm_line).collect();
+        assert_eq!(disasm_line_index(&lines, 0), Some(0));
+        assert_eq!(disasm_line_index(&lines, 2), Some(0));
+        assert_eq!(disasm_line_index(&lines, 3), Some(1));
+        assert_eq!(disasm_line_index(&lines, 99), Some(1));
+        assert_eq!(disasm_line_index(&[], 0), None);
+    }
+}
+
+#[cfg(test)]
 mod ui_regressions {
     use super::*;
     use gtk::glib::translate::IntoGlib;
+
+    fn pump_main_context_for(ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while glib::MainContext::default().iteration(false) {}
+    }
+
+    fn pump_until(timeout_ms: u64, condition: &dyn Fn() -> bool) -> bool {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            while glib::MainContext::default().iteration(false) {}
+            if condition() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Depth-first search for a widget by its tooltip (used to poke the
+    /// disassembly selector combos from the real main-window tree).
+    fn find_widget_by_tooltip(root: &Widget, tooltip: &str) -> Option<Widget> {
+        if root.tooltip_text().as_deref() == Some(tooltip) {
+            return Some(root.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find_widget_by_tooltip(&widget, tooltip) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
 
     // Regression coverage for the two GTK re-entrancy crashes on the key path and
     // for the selection highlight's vertical position.
@@ -6785,6 +7707,316 @@ mod ui_regressions {
         state.save(&grid).unwrap();
         assert!(std::fs::read(&empty_path).unwrap().is_empty());
         std::fs::remove_file(&empty_path).ok();
+
+        // 8. Disassembly pane: toggled via the View action, decodes live
+        //    EditableDocument bytes off the main thread, stays aligned with
+        //    hex scrolling, follows carets/clicks/branches, refreshes after
+        //    edits without touching on-disk bytes, auto-detects ELF bitness,
+        //    and honors syntax / manual bitness selectors.
+        {
+            let code_path = std::env::temp_dir().join(format!(
+                "hexforge-disasm-{}.bin",
+                std::process::id()
+            ));
+            let elf_path = std::env::temp_dir().join(format!(
+                "hexforge-disasm-elf-{}.bin",
+                std::process::id()
+            ));
+            let mut code = vec![0x90u8; 128];
+            code[1..4].copy_from_slice(&[0x48, 0x31, 0xC0]); // xor rax,rax
+            code[4..6].copy_from_slice(&[0xEB, 0x02]); // jmp +2 -> offset 8
+            code[6] = 0xCC;
+            code[7] = 0xCC;
+            code[8] = 0xC3;
+            std::fs::write(&code_path, &code).unwrap();
+
+            let mut elf = vec![0x90u8; 64];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // little-endian
+            elf[0x12..0x14].copy_from_slice(&0x3Eu16.to_le_bytes()); // EM_X86_64
+            elf[0x18..0x20].copy_from_slice(&0x401000u64.to_le_bytes());
+            std::fs::write(&elf_path, &elf).unwrap();
+
+            let disasm_state = AppState::new();
+            let disasm_window = gtk::ApplicationWindow::builder().build();
+            disasm_window.set_default_size(1000, 640);
+            let disasm_root = build_main_window_with_path(
+                &disasm_window,
+                disasm_state.clone(),
+                Some(code_path.clone()),
+            );
+            disasm_window.set_child(Some(&disasm_root));
+            disasm_window.present();
+            for _ in 0..20 {
+                while glib::MainContext::default().iteration(false) {}
+            }
+
+            let toggle = disasm_window
+                .lookup_action("toggle-disasm")
+                .expect("win.toggle-disasm action");
+            toggle.activate(None);
+            assert!(disasm_state.inner.borrow().disasm_enabled);
+            assert!(
+                pump_until(3000, &|| {
+                    let st = disasm_state.inner.borrow();
+                    !st.disasm_lines.is_empty()
+                        && st
+                            .disasm_label
+                            .as_ref()
+                            .is_some_and(|l| l.text().contains("instructions"))
+                }),
+                "disassembly decode did not finish"
+            );
+            {
+                let st = disasm_state.inner.borrow();
+                assert_eq!(st.disasm_lines[0].offset, 0);
+                assert!(st.disasm_lines[0].text.contains("nop"));
+                let xor = st.disasm_lines.iter().find(|l| l.offset == 1).unwrap();
+                assert!(xor.text.contains("xor"));
+                let jmp = st.disasm_lines.iter().find(|l| l.offset == 4).unwrap();
+                assert!(jmp.text.contains("jmp"));
+                assert_eq!(jmp.flow, FlowControl::Branch);
+                assert_eq!(jmp.target, Some(8));
+                let summary = st.disasm_label.as_ref().unwrap().text().to_string();
+                assert!(summary.contains("x86-64"), "summary was {summary:?}");
+            }
+
+            // Clicking a disassembly line moves the hex caret; Enter/follow
+            // jumps to a direct branch target.
+            let jmp_index = {
+                let st = disasm_state.inner.borrow();
+                st.disasm_lines
+                    .iter()
+                    .position(|l| l.offset == 4)
+                    .unwrap()
+            };
+            disasm_state.disasm_set_top(0);
+            handle_disasm_click(
+                &disasm_state,
+                jmp_index as f32 * DISASM_LINE_HEIGHT + 4.0,
+            );
+            assert_eq!(disasm_state.inner.borrow().caret, 4);
+            let lines_before_move = disasm_state.inner.borrow().disasm_lines.len();
+            disasm_state.disasm_follow_target(jmp_index);
+            assert_eq!(disasm_state.inner.borrow().caret, 8);
+            assert_eq!(
+                disasm_state.inner.borrow().disasm_lines.len(),
+                lines_before_move,
+                "moving within the same viewport window must keep cached lines"
+            );
+
+            // Current-instruction highlight geometry: render the disassembly
+            // widget offscreen and check the careted line's highlight band
+            // (and caret accent) contains the blue pixels and no other line
+            // does.
+            {
+                let mut st = disasm_state.inner.borrow_mut();
+                st.theme = crate::theme::builtin_theme("light").unwrap();
+                st.caret = 8;
+            }
+            disasm_state.refresh_inspector();
+            disasm_state.disasm_set_top(0);
+            let highlight_index = {
+                let st = disasm_state.inner.borrow();
+                st.disasm_lines
+                    .iter()
+                    .position(|l| 8 >= l.offset && 8 < l.offset + l.len as u64)
+                    .unwrap()
+            };
+            let ghost = disasm_imp::DisasmWidget::create(disasm_state.clone());
+            let ghost_window = gtk::Window::new();
+            ghost_window.set_default_size(520, 200);
+            ghost_window.set_child(Some(&ghost));
+            ghost_window.present();
+            pump_main_context_for(80);
+            let (gw, gh) = (ghost.width(), ghost.height());
+            assert!(gw > 0 && gh > 0, "disasm widget must be allocated");
+            let snap = gtk::Snapshot::new();
+            ghost_window.snapshot_child(&ghost, &snap);
+            let node = snap.to_node().expect("disasm render node");
+            let mut surface =
+                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, gw, gh).unwrap();
+            node.draw(&gtk::cairo::Context::new(&surface).unwrap());
+            surface.flush();
+            let (stride, width, height) = (
+                surface.stride() as usize,
+                surface.width() as usize,
+                surface.height() as usize,
+            );
+            let data = surface.data().unwrap();
+            let blue_rows: Vec<usize> = (0..height)
+                .filter(|&y| {
+                    (0..width).any(|x| {
+                        let i = y * stride + x * 4;
+                        let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
+                        b - r > 40 && b - g > 20
+                    })
+                })
+                .collect();
+            let band_top = DISASM_LINE_HEIGHT * highlight_index as f32;
+            let band_bottom = band_top + DISASM_LINE_HEIGHT;
+            assert!(
+                blue_rows.len() >= 10,
+                "disassembly caret band not rendered: {blue_rows:?}"
+            );
+            assert!(
+                blue_rows
+                    .iter()
+                    .all(|&y| (y as f32) >= band_top && (y as f32) < band_bottom),
+                "disassembly caret band must stay on line {highlight_index}: {blue_rows:?}"
+            );
+            ghost_window.destroy();
+
+            // Live bytes: editing byte 4 (jmp -> nop) in the document must
+            // update the disassembly while the on-disk file stays untouched.
+            {
+                let document = disasm_state.inner.borrow().document.clone().unwrap();
+                let mut doc = document.lock().unwrap();
+                let before = doc.read_byte(4).unwrap();
+                doc.apply_edit(4, before, 0x90).unwrap();
+            }
+            {
+                let mut st = disasm_state.inner.borrow_mut();
+                AppState::after_document_change(&mut st, 128, 128, None);
+            }
+            disasm_state.refresh_inspector();
+            assert!(
+                pump_until(3000, &|| {
+                    let st = disasm_state.inner.borrow();
+                    st.disasm_lines
+                        .iter()
+                        .find(|l| l.offset == 4)
+                        .is_some_and(|l| l.text.contains("nop"))
+                }),
+                "edit did not refresh the disassembly"
+            );
+            assert_eq!(
+                std::fs::read(&code_path).unwrap()[4],
+                0xEB,
+                "disassembly must decode live document bytes, not the disk file"
+            );
+
+            // Hex scroll sync: a scrollbar move updates top_row and decodes a
+            // window starting at the new first visible hex row (32 = row 2).
+            {
+                let mut st = disasm_state.inner.borrow_mut();
+                st.visible_rows = 2;
+                configure_adjustment(&st);
+            }
+            let hex_adjustment = disasm_state.inner.borrow().adjustment.clone().unwrap();
+            hex_adjustment.set_value(2.0);
+            assert_eq!(disasm_state.inner.borrow().top_row, 2);
+            assert!(
+                pump_until(3000, &|| {
+                    let st = disasm_state.inner.borrow();
+                    st.disasm_lines
+                        .first()
+                        .is_some_and(|l| l.offset == 32)
+                        && st.disasm_top_line == 0
+                }),
+                "disassembly did not follow hex scroll"
+            );
+
+            // ELF auto-detection selects x86-64 decode mode from the live bytes.
+            let grid2 = HexGrid::new(disasm_state.clone());
+            disasm_state.open_path(elf_path.clone(), &grid2).unwrap();
+            assert!(
+                pump_until(3000, &|| {
+                    let st = disasm_state.inner.borrow();
+                    !st.disasm_lines.is_empty()
+                        && st
+                            .disasm_label
+                            .as_ref()
+                            .is_some_and(|l| l.text().contains("auto ELF"))
+                }),
+                "ELF auto-detect summary missing"
+            );
+            {
+                let st = disasm_state.inner.borrow();
+                let summary = st.disasm_label.as_ref().unwrap().text().to_string();
+                assert!(summary.contains("x86-64 (auto ELF)"), "{summary:?}");
+            }
+
+            // Syntax selector: Gas changes the rendered xor operands.
+            disasm_state.open_path(code_path.clone(), &grid2).unwrap();
+            assert!(
+                pump_until(3000, &|| {
+                    let st = disasm_state.inner.borrow();
+                    st.disasm_lines
+                        .iter()
+                        .find(|l| l.offset == 1)
+                        .is_some_and(|l| l.text.contains("xor"))
+                        && st
+                            .disasm_label
+                            .as_ref()
+                            .is_some_and(|l| l.text().contains("instructions"))
+                }),
+                "reopen did not decode"
+            );
+            let nasm_xor = disasm_state
+                .inner
+                .borrow()
+                .disasm_lines
+                .iter()
+                .find(|l| l.offset == 1)
+                .unwrap()
+                .text
+                .clone();
+            let syntax_combo = find_widget_by_tooltip(&disasm_root, "Assembly syntax")
+                .and_then(|w| w.downcast::<gtk::ComboBoxText>().ok())
+                .expect("syntax selector");
+            syntax_combo.set_active_id(Some("gas"));
+            assert!(
+                pump_until(3000, &|| {
+                    let st = disasm_state.inner.borrow();
+                    st.disasm_lines
+                        .iter()
+                        .find(|l| l.offset == 1)
+                        .is_some_and(|l| l.text.contains('%') && l.text != nasm_xor)
+                }),
+                "Gas syntax did not re-render"
+            );
+
+            // Bitness override selector: manual 32-bit mode is reflected in
+            // the summary, proving the combo drives the decode.
+            let bitness_combo = find_widget_by_tooltip(&disasm_root, "Decode mode (Auto detects x86 ELF/PE)")
+                .and_then(|w| w.downcast::<gtk::ComboBoxText>().ok())
+                .expect("bitness selector");
+            bitness_combo.set_active_id(Some("32"));
+            assert!(
+                pump_until(3000, &|| {
+                    let st = disasm_state.inner.borrow();
+                    !st.disasm_lines.is_empty()
+                        && st
+                            .disasm_label
+                            .as_ref()
+                            .is_some_and(|l| l.text().contains("x86-32 (manual)"))
+                }),
+                "manual bitness summary missing"
+            );
+
+            // Toggling the pane off clears its decoded lines; toggling it
+            // back on decodes again.
+            toggle.activate(None);
+            {
+                let st = disasm_state.inner.borrow();
+                assert!(!st.disasm_enabled);
+                assert!(st.disasm_lines.is_empty());
+            }
+            toggle.activate(None);
+            assert!(disasm_state.inner.borrow().disasm_enabled);
+            assert!(
+                pump_until(3000, &|| {
+                    !disasm_state.inner.borrow().disasm_lines.is_empty()
+                }),
+                "re-enabling the pane did not decode"
+            );
+
+            disasm_window.destroy();
+            std::fs::remove_file(&code_path).ok();
+            std::fs::remove_file(&elf_path).ok();
+        }
 
         match previous_config_home {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),

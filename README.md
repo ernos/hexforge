@@ -24,6 +24,7 @@ A fast Linux GUI hex editor. Rust workspace with a GTK4 front end and a GUI-inde
 - **Inspector and bookmarks** — decoded byte values, selection status, bookmarks (`Ctrl+B`, `F2` / `Shift+F2`).
 - **Atomic save** — same-directory temp file, fsync, device/inode/mtime/ctime verification, rename. **Save As…** (`Ctrl+Shift+S`) writes a copy to another file and retargets the document.
 - **Recent files** — File → Recents lists recently opened files (most recent first, deduplicated) and reopens one on selection; entries whose files are gone drop out. Persisted in `settings.conf`.
+- **Disassembly pane** — toggle a synchronized x86/x64 disassembly view from the header “Disasm” button or View → Toggle Disassembly. It decodes live document bytes (including unsaved edits) off the main thread, highlights the current instruction, syncs clicks and caret movement with the hex grid, follows direct branch/call targets with Enter, re-anchors when the hex grid scrolls, and offers Auto/16/32/64-bit and NASM/Intel/AT&T selectors with ELF/PE detection (assembling is not yet supported).
 
 ---
 
@@ -135,6 +136,8 @@ See **[PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)** for full protocol spec an
 | Atomic save | Temp file → write → fsync → verify device/inode/size/mtime/ctime → rename |
 | Search correctness | `needle.len()-1` carry across chunks; straddling matches counted once |
 | Plugin edits validated by host | Bounds-checked, edit-mode gated before touching document |
+| Hex grid / disassembly synchronisation | Disassembly decodes a visible 4096-byte window on a worker from live `EditableDocument::read_at` (never disk); generation-guarded callbacks; grid scroll re-anchors disassembly to the top row |
+| Themes cover disassembly | Disassembly snapshot colours come from the active XML theme (foreground + selection-range/caret highlight) |
 | GTK 4.0 APIs only | Ubuntu 22.04 ships GTK 4.6; no 4.12+ conveniences |
 | Minimal dependencies | Core: `memchr`, `memmap2`, `rayon`, `libc` |
 

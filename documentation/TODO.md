@@ -61,13 +61,6 @@ Item format:
       role/children for `HexGrid` so AT/keyboard-only use is not
       sighted-pointer-only. Acceptance: AT-SPI or GTK inspector check
       recorded; keyboard-only usability pass in M6 list.
-- [ ] **Disassembly view (hexdisasm phase 2)** — a synchronized
-      disassembly pane beside the hex grid, decoding live
-      `EditableDocument` bytes (never the on-disk file) with
-      current-instruction highlight, caret↔instruction sync, follow-jump,
-      and an arch/bitness/syntax selector auto-detected from ELF/PE.
-      Acceptance: Xvfb GUI regression + screenshot evidence; disassembly
-      stays aligned with the hex grid on scroll and after edits.
 
 ## Later / release (M6)
 
@@ -135,3 +128,21 @@ Item format:
   invalid-sweep/gas-syntax/ELF/PE/unknown); `cargo clippy --workspace
   --all-targets -- -D warnings` passed; `cargo test --workspace` passed
   (41 GTK + core). No GUI yet — the disassembly pane is the next phase.
+- **Disassembly view (`hexdisasm` phase 2)** — 2026-12-25 (this commit):
+  synchronized disassembly pane in the outer vertical `GtkPaned` (toggle
+  via header "Disasm" button or View → Toggle Disassembly), hidden by
+  default. Decodes a 4096-byte window anchored at the first visible hex
+  row on a worker thread from live `EditableDocument::read_at` bytes (never
+  the disk file), guarded by `disasm_generation`; auto-detects bitness from
+  live ELF/PE headers with Auto/16/32/64 and NASM/Intel/AT&T selectors plus
+  a status summary. Current instruction highlighted from theme colours;
+  clicking a line moves the hex caret, Enter follows direct branch/call
+  targets, the pane has its own scrollbar/wheel scrolling, hex scroll
+  re-anchors the disassembly top, and edits invalidate/re-decode live bytes.
+  Acceptance: `cargo test --workspace` passed (15 `hexdisasm`, 43
+  `hexforge` including display-dependent test, plus `hexcore`);
+  `xvfb-run -a cargo test -p hexforge` passed (43); `cargo clippy
+  --workspace --all-targets -- -D warnings` passed; Xvfb GUI smoke on an
+  opened fixture stayed alive through the timeout (exit 124); screenshot
+  evidence in `qa/disassembly-pane/pane.png`. Assembling (text→bytes) is
+  still deferred (TODO Later).

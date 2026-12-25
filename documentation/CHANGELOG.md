@@ -21,6 +21,19 @@ the crate versions in `crates/*/Cargo.toml` (there are no git tags yet).
   `BUILD_PLAN.md` on 2026-12-25; treat older entries as summaries, not
   as a substitute for the commit messages.
 
+## [Unreleased]
+
+### Added
+
+- Synchronized x86/x64 disassembly pane (`TODO.md` disassembly view item):
+  toggle it from the header "Disasm" button or View → Toggle Disassembly.
+  It decodes a visible 4096-byte window of live document bytes on a worker
+  thread (so unsaved edits show immediately), highlights the instruction
+  containing the hex caret, moves the hex caret when a line is clicked,
+  follows direct branch/call targets with Enter, keeps its own scrollbar,
+  re-anchors on hex-grid scroll, and offers Auto/16/32/64-bit and
+  NASM/Intel/AT&T selectors with ELF/PE auto-detection. All colours come
+  from the active theme.
 
 ##  [0.1.8] — 2026-12-25
 
