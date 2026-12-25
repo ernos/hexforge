@@ -21,7 +21,7 @@ the crate versions in `crates/*/Cargo.toml` (there are no git tags yet).
   `BUILD_PLAN.md` on 2026-12-25; treat older entries as summaries, not
   as a substitute for the commit messages.
 
-## [Unreleased]
+## [0.1.9]
 
 ### Added
 

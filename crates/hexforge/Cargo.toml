@@ -1,6 +1,6 @@
 [package]
 name = "hexforge"
-version = "0.1.8"
+version = "0.1.9"
 description = "Hexforge is a blazing fast hexadecimal editor with a disassembler for Linux, Windows and macOS. It is written in Rust and GTK4 and supports plugins written in any language. "
 authors = [ "Maximilian Cornett<max@yourdev.net>" ]
 repository = "https://github.com/ernos/hexforge"
