@@ -38,6 +38,9 @@ crates/
 │   ├── search.rs     # Parallel search with chunk-boundary carry
 │   ├── format.rs     # Row formatter (hex + ASCII + byte classification)
 │   └── bin/bench.rs  # Headless microbenchmarks
+├── hexdisasm/        # GUI-independent x86/x64 disassembler (iced-x86)
+│   ├── decode.rs     # Instruction decode + Intel/NASM/AT&T formatting
+│   └── detect.rs     # ELF/PE header detection (auto bitness)
 └── hexforge/           # GTK4 application (`-p hexforge`)
     ├── main.rs       # Entry point, args, self-test
     ├── ui.rs         # AppState, window, HexGrid, paste/Delete/Backspace, key handling

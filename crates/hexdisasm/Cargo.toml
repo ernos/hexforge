@@ -1,0 +1,13 @@
+[package]
+name = "hexdisasm"
+version = "0.1.0"
+description = "GUI-independent x86/x64 disassembler for the HexForge hex editor"
+authors = [ "Maximilian Cornett<max@yourdev.net>" ]
+repository = "https://github.com/ernos/hexforge"
+homepage = "https://www.yourdev.net/hexforge"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+iced-x86 = "1.22"

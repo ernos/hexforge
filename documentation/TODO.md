@@ -61,6 +61,13 @@ Item format:
       role/children for `HexGrid` so AT/keyboard-only use is not
       sighted-pointer-only. Acceptance: AT-SPI or GTK inspector check
       recorded; keyboard-only usability pass in M6 list.
+- [ ] **Disassembly view (hexdisasm phase 2)** — a synchronized
+      disassembly pane beside the hex grid, decoding live
+      `EditableDocument` bytes (never the on-disk file) with
+      current-instruction highlight, caret↔instruction sync, follow-jump,
+      and an arch/bitness/syntax selector auto-detected from ELF/PE.
+      Acceptance: Xvfb GUI regression + screenshot evidence; disassembly
+      stays aligned with the hex grid on scroll and after edits.
 
 ## Later / release (M6)
 
@@ -76,6 +83,11 @@ Item format:
 - [ ] **Crash/diagnostic export** that redacts filenames by default.
       Acceptance: export contains no absolute paths by default; covered
       by a test or a documented manual check.
+- [ ] **Assembling (edit assembly)** — text→bytes encode path behind an
+      "edit instruction" command, applied as a size-changing splice and
+      undoable. Acceptance: round-trip decode→edit→assemble→overwrite
+      test plus a negative control (length-changing edit updates the
+      document).
 
 ## Done
 
@@ -113,3 +125,13 @@ Item format:
   says version 0.1.5, uses `-p hexforge` for all commands, documents
   size-changing editing/ceiling, and links to `BUGS.md`/`TODO.md` instead
   of duplicating stale lists.
+- **x86/x64 disassembly core crate (`hexdisasm`)** — 2026-12-25 (this
+  commit): GUI-independent `iced-x86` decode (`disassemble`,
+  `DecodedInstruction`, `Bitness`, `Syntax`, `FlowControl`) with
+  Intel/NASM/AT&T formatting, direct branch/call target resolution,
+  one-byte `(bad)` entries for undecodable bytes, and x86 ELF/PE header
+  detection (`detect`, `Detected`, `Format`). Acceptance:
+  `cargo test -p hexdisasm` passed (15 tests: decode/format/flow/target/
+  invalid-sweep/gas-syntax/ELF/PE/unknown); `cargo clippy --workspace
+  --all-targets -- -D warnings` passed; `cargo test --workspace` passed
+  (41 GTK + core). No GUI yet — the disassembly pane is the next phase.
