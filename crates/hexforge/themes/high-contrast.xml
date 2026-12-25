@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- HexForge built-in theme: High Contrast. See light.xml for the format documentation. -->
+<hexforge-theme id="high-contrast" name="High Contrast" variant="dark" version="1">
+  <color role="background" value="#000000"/>
+  <color role="foreground" value="#FFFFFF"/>
+  <color role="offset" value="#00FFFF"/>
+  <color role="caret" value="#0000FF" alpha="0.90"/>
+  <color role="selection-range" value="#0000FF" alpha="0.35"/>
+  <color role="search-highlight" value="#FFFF00" alpha="0.35"/>
+  <color role="comment" value="#00FF00"/>
+  <color role="byte-zero" value="#00FFFF"/>
+  <color role="byte-printable" value="#FFFFFF"/>
+  <color role="byte-whitespace" value="#FFFFFF"/>
+  <color role="byte-control" value="#FF8800"/>
+  <color role="byte-high" value="#FF00FF"/>
+</hexforge-theme>

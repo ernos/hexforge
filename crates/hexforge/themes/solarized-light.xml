@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- HexForge built-in theme: Solarized Light. See light.xml for the format documentation. -->
+<hexforge-theme id="solarized-light" name="Solarized Light" variant="light" version="1">
+  <color role="background" value="#FDF6E3"/>
+  <color role="foreground" value="#586E75"/>
+  <color role="offset" value="#93A1A1"/>
+  <color role="caret" value="#268BD2" alpha="0.85"/>
+  <color role="selection-range" value="#268BD2" alpha="0.30"/>
+  <color role="search-highlight" value="#B58900" alpha="0.35"/>
+  <color role="comment" value="#859900"/>
+  <color role="byte-zero" value="#93A1A1"/>
+  <color role="byte-printable" value="#586E75"/>
+  <color role="byte-whitespace" value="#93A1A1"/>
+  <color role="byte-control" value="#CB4B16"/>
+  <color role="byte-high" value="#6C71C4"/>
+</hexforge-theme>

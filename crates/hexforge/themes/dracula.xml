@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- HexForge built-in theme: Dracula. See light.xml for the format documentation. -->
+<hexforge-theme id="dracula" name="Dracula" variant="dark" version="1">
+  <color role="background" value="#282A36"/>
+  <color role="foreground" value="#F8F8F2"/>
+  <color role="offset" value="#6272A4"/>
+  <color role="caret" value="#6272A4" alpha="0.90"/>
+  <color role="selection-range" value="#6272A4" alpha="0.35"/>
+  <color role="search-highlight" value="#F1FA8C" alpha="0.30"/>
+  <color role="comment" value="#50FA7B"/>
+  <color role="byte-zero" value="#6272A4"/>
+  <color role="byte-printable" value="#F8F8F2"/>
+  <color role="byte-whitespace" value="#6272A4"/>
+  <color role="byte-control" value="#FFB86C"/>
+  <color role="byte-high" value="#BD93F9"/>
+</hexforge-theme>

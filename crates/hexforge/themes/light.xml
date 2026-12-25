@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  HexForge built-in theme: Light
+
+  To customize, copy this file to ~/.config/hexforge/themes/ (or point
+  HEXFORGE_THEME_PATH at a directory containing your copies), edit the
+  colors, then pick the theme under Settings, Appearance and use
+  "Reload themes" after further edits.
+
+  Format (version 1):
+    Root element hexforge-theme with attributes:
+      id       required, lowercase letters/digits/hyphen/underscore
+      name     display name (defaults to id)
+      variant  "light" or "dark" (controls the GTK chrome darkness and
+               the fallbacks used for any missing optional colors)
+    Child element color with attributes:
+      role     one of: background, foreground (both required), offset,
+               caret, selection-range, search-highlight, comment,
+               byte-zero, byte-printable, byte-whitespace, byte-control,
+               byte-high
+      value    #RGB, #RRGGBB or #RRGGBBAA (can also be the element text)
+      alpha    optional, 0.0 to 1.0, overrides any alpha in value
+    An optional css element holds extra GTK CSS appended after the
+    generated rules for the .hexforge-root widget class.
+-->
+<hexforge-theme id="light" name="Light" variant="light" version="1">
+  <color role="background" value="#FFFFFF"/>
+  <color role="foreground" value="#1F2328"/>
+  <color role="offset" value="#6E7585"/>
+  <color role="caret" value="#2B6ECB" alpha="0.92"/>
+  <color role="selection-range" value="#2B6ECB" alpha="0.35"/>
+  <color role="search-highlight" value="#F5B82E" alpha="0.32"/>
+  <color role="comment" value="#2E7D32"/>
+  <color role="byte-zero" value="#8A9199"/>
+  <color role="byte-printable" value="#1F2328"/>
+  <color role="byte-whitespace" value="#6E7585"/>
+  <color role="byte-control" value="#C2410C"/>
+  <color role="byte-high" value="#6D28D9"/>
+</hexforge-theme>

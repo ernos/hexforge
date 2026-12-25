@@ -1,0 +1,12 @@
+id = "comments"
+name = "Comments"
+version = "0.1.0"
+description = "Adds a per-byte comment column. Press ; to add/edit a comment at the caret."
+command = "python3"
+args = ["{plugin_dir}/plugin.py"]
+
+[capabilities]
+inspect = true
+commands = true
+annotations = true
+analyze = true

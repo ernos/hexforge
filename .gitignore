@@ -1,0 +1,5 @@
+target/
+commit-message.md
+qa/
+Cargo.lock
+**/__pycache__/

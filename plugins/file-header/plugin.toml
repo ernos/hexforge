@@ -1,0 +1,10 @@
+id = "file-header"
+name = "File Header Information"
+version = "0.1.0"
+description = "Displays file type, PE/ELF header info in sidebar. Use menu for detailed PE header view."
+command = "python3"
+args = ["{plugin_dir}/plugin.py"]
+
+[capabilities]
+inspect = true
+commands = true

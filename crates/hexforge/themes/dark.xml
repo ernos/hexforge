@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- HexForge built-in theme: Dark. See light.xml for the full format documentation. -->
+<hexforge-theme id="dark" name="Dark" variant="dark" version="1">
+  <color role="background" value="#1E1E1E"/>
+  <color role="foreground" value="#D4D4D4"/>
+  <color role="offset" value="#858585"/>
+  <color role="caret" value="#264F78" alpha="0.92"/>
+  <color role="selection-range" value="#264F78" alpha="0.45"/>
+  <color role="search-highlight" value="#F5B82E" alpha="0.35"/>
+  <color role="comment" value="#8CC98C"/>
+  <color role="byte-zero" value="#6B7280"/>
+  <color role="byte-printable" value="#D4D4D4"/>
+  <color role="byte-whitespace" value="#9AA3AD"/>
+  <color role="byte-control" value="#FF9E64"/>
+  <color role="byte-high" value="#C586C0"/>
+</hexforge-theme>

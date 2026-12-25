@@ -1,0 +1,11 @@
+id = "xor"
+name = "XOR Transform"
+version = "0.1.0"
+description = "Transforms selected bytes by XOR with 0xFF. Demonstrates transform and command plugin capabilities."
+command = "python3"
+args = ["{plugin_dir}/plugin.py"]
+
+[capabilities]
+transform = true
+commands = true
+inspect = true
