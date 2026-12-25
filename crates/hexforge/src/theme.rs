@@ -365,6 +365,31 @@ fn collect_from_dirs(dirs: &[PathBuf]) -> ThemeCatalog {
     ThemeCatalog { themes, errors }
 }
 
+/// Set the GTK chrome dark/light preference on `settings`. GTK 4.20+
+/// replaces the deprecated `gtk-application-prefer-dark-theme` boolean with
+/// the `gtk-interface-color-scheme` enum (1 = default, 2 = dark, 3 = light);
+/// older GTK (Ubuntu 22.04 ships 4.6) only has the boolean. Feature-detect
+/// the property at runtime so the crate keeps targeting GTK 4.0 APIs.
+fn set_dark_chrome(settings: &gtk::Settings, dark: bool) {
+    use glib::prelude::ObjectExt;
+    use glib::translate::ToGlibPtrMut;
+
+    const PROPERTY: &str = "gtk-interface-color-scheme";
+    if let Some(pspec) = settings.find_property(PROPERTY) {
+        // GtkInterfaceColorScheme::Dark / Light.
+        let mut value = glib::Value::from_type(pspec.value_type());
+        unsafe {
+            glib::gobject_ffi::g_value_set_enum(
+                value.to_glib_none_mut().0,
+                if dark { 2 } else { 3 },
+            );
+        }
+        settings.set_property_from_value(PROPERTY, &value);
+    } else {
+        settings.set_gtk_application_prefer_dark_theme(dark);
+    }
+}
+
 /// Install `theme` on the default display: set the GTK dark-chrome
 /// preference, replace the previously installed provider (if any) with a
 /// fresh one carrying the theme CSS, and return the new provider so the
@@ -374,7 +399,7 @@ pub fn apply_to_display(theme: &Theme, old: Option<&gtk::CssProvider>) -> Option
         return None;
     }
     if let Some(settings) = gtk::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(theme.variant.is_dark());
+        set_dark_chrome(&settings, theme.variant.is_dark());
     }
     let display = gtk::gdk::Display::default()?;
     if let Some(old) = old {
