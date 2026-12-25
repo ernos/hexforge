@@ -188,6 +188,15 @@ impl Theme {
             self.background.to_css(),
             self.foreground.to_css()
         );
+        // GTK 4.24+ warns when a theme's scrollbar slider border plus
+        // negative margins yields a negative measured minimum size (Breeze
+        // sets `margin: -9px; border: 5px solid transparent` around a 6px
+        // slider, giving 6 + 10 - 18 = -2). Floor only the perpendicular
+        // thickness so the slider's minimum length keeps the theme's value.
+        css.push_str(
+            "scrollbar.vertical slider { min-width: 8px; }\n\
+             scrollbar.horizontal slider { min-height: 8px; }\n",
+        );
         if let Some(raw) = &self.css {
             css.push_str(raw);
             css.push('\n');
@@ -872,7 +881,12 @@ mod tests {
         .unwrap();
         let css = theme.css_text();
         assert!(css.contains(".hexforge-root { background-color: #ffffff; color: #000000; }"), "{css}");
-        assert!(css.contains("entry { color: red; }"), "{css}");
+        // The theme's raw CSS stays after the baseline rules so it can override them.
+        let floor = css
+            .find("scrollbar.vertical slider { min-width: 8px; }")
+            .expect("vertical slider floor");
+        assert!(css.contains("scrollbar.horizontal slider { min-height: 8px; }"), "{css}");
+        assert!(floor < css.find("entry { color: red; }").unwrap(), "{css}");
 
         let caret = rgba(0x2B, 0x6E, 0xCB, 235);
         let gdk = caret.to_gdk();
